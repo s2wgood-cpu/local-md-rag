@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import stat
 import unicodedata
 from pathlib import Path
@@ -369,14 +370,37 @@ def should_send_embed_api_key(
 
 
 _BLOCKED_EMBED_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
+_AWS_IPV6_IMDS = ipaddress.ip_address("fd00:ec2::254")
 
 
-def is_disallowed_embed_url(url: str) -> bool:
-    """True for empty/invalid URLs and cloud-metadata / link-local / unspecified / multicast hosts."""
+def _unwrap_ip(addr: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> Union[ipaddress.IPv4Address, ipaddress.IPv6Address]:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _is_blocked_embed_ip(
+    addr: Union[ipaddress.IPv4Address, ipaddress.IPv6Address],
+    *,
+    block_loopback: bool = False,
+) -> bool:
+    unwrapped = _unwrap_ip(addr)
+    if unwrapped.is_link_local or unwrapped.is_unspecified or unwrapped.is_multicast:
+        return True
+    if unwrapped == _AWS_IPV6_IMDS:
+        return True
+    if block_loopback and unwrapped.is_loopback:
+        return True
+    return False
+
+
+def is_disallowed_embed_url(url: str, *, resolve_dns: bool = True) -> bool:
+    """True for empty/invalid URLs, metadata/link-local/unspecified/multicast hosts, and DNS-rebinding targets."""
     ep = normalize_embed_endpoint(url)
     if not ep:
         return True
-    host = (urlsplit(ep).hostname or "").strip().strip(".").lower()
+    parsed = urlsplit(ep)
+    host = (parsed.hostname or "").strip().strip(".").lower()
     if not host:
         return True
     if host in _BLOCKED_EMBED_HOSTS:
@@ -384,10 +408,30 @@ def is_disallowed_embed_url(url: str) -> bool:
     try:
         addr = ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
+        if not resolve_dns or host == "localhost":
+            return False
+        try:
+            port = parsed.port
+        except ValueError:
+            return True
+        eff_port = port if port is not None else (443 if parsed.scheme.lower() == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, eff_port, type=socket.SOCK_STREAM)
+        except (socket.gaierror, OSError, ValueError):
+            return False
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            raw_ip = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(raw_ip)
+            except ValueError:
+                continue
+            if _is_blocked_embed_ip(resolved_ip, block_loopback=True):
+                return True
         return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    return bool(addr.is_link_local or addr.is_unspecified or addr.is_multicast)
+    return _is_blocked_embed_ip(addr, block_loopback=False)
 
 
 def is_vault_config_trusted(trust_vault_config: Optional[bool] = None) -> bool:

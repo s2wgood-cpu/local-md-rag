@@ -22,7 +22,7 @@
 - Hybrid vector search is optional and disabled unless explicitly configured.
 - An untrusted `embed_url` defined in a vault's `<vault>/.md-rag.json` **never** receives `MD_RAG_EMBED_API_KEY`; API keys are only sent to environment/CLI-configured endpoints.
 - **SSRF default-deny**: `embed_url` / `embed_urls` in a vault's `.md-rag.json` are **ignored by default**. Set `MD_RAG_TRUST_VAULT_CONFIG=1` (or pass `trust_vault_config=True`) only for vaults you fully trust.
-- **Metadata IP filtering**: Cloud-metadata, link-local, unspecified and multicast targets (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, `::`, `metadata.google.internal`, `metadata.goog`) are always rejected, even for env/CLI/trusted endpoints, and by `/api/test-embed`.
+- **Metadata IP & DNS-rebinding filtering**: Cloud-metadata, link-local, unspecified and multicast targets (`169.254.0.0/16`, `::ffff:169.254.169.254`, `fd00:ec2::254`, `fe80::/10`, `0.0.0.0`, `::`, `metadata.google.internal`, `metadata.goog`) are always rejected, even for env/CLI/trusted endpoints, and by `/api/test-embed`. Non-`localhost` hostnames are also resolved via `socket.getaddrinfo()` so DNS rebinding to metadata/link-local/loopback (`127.0.0.0/8`, `::1`) is blocked while legitimate LAN/Tailscale hostnames (e.g., RFC1918) remain allowed (fail-open on offline DNS errors).
 - Embedding URLs are restricted to `http` and `https` schemes.
 - `_NoRedirectHandler` blocks HTTP `30x` redirects to prevent SSRF pivots and credential/header leakage to unintended hosts.
 - HTTP responses from embedding endpoints are capped at **16 MiB** to prevent memory exhaustion from oversized or hostile payloads.

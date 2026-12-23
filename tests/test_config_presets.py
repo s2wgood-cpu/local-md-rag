@@ -350,6 +350,8 @@ class TestEmbedSSRF(unittest.TestCase):
     def test_metadata_hosts_blocked(self) -> None:
         bad = [
             "http://169.254.169.254/latest",
+            "http://[::ffff:169.254.169.254]/latest",
+            "http://[fd00:ec2::254]/latest",
             "http://[fe80::1]:8080/x",
             "http://0.0.0.0:8080/x",
             "http://metadata.google.internal/x",
@@ -358,6 +360,7 @@ class TestEmbedSSRF(unittest.TestCase):
             self.assertTrue(config.is_disallowed_embed_url(u), u)
         self.assertTrue(config.is_disallowed_embed_url(""))
         self.assertFalse(config.is_disallowed_embed_url("http://127.0.0.1:8080/v1/embeddings"))
+        self.assertFalse(config.is_disallowed_embed_url("http://93.184.216.34:8080/v1/embeddings"))
         self.assertEqual(config.get_embed_urls(embed_urls=bad), [])
         os.environ["MD_RAG_EMBED_URLS"] = ",".join(bad)
         self.assertEqual(config.get_embed_urls(), [])
@@ -365,6 +368,34 @@ class TestEmbedSSRF(unittest.TestCase):
             json.dumps({"embed_urls": bad}), encoding="utf-8"
         )
         self.assertEqual(config.get_embed_urls(vault_dir=self.vault, trust_vault_config=True), [])
+
+    def test_dns_resolved_ssrf_and_rebinding(self) -> None:
+        import socket
+
+        def _fake_gai(ip: str):
+            fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            return [(fam, socket.SOCK_STREAM, 6, "", (ip, 8080))]
+
+        with mock.patch("local_md_rag.config.socket.getaddrinfo", return_value=_fake_gai("169.254.169.254")):
+            self.assertTrue(config.is_disallowed_embed_url("http://evil-meta.example/v1/embeddings"))
+        with mock.patch("local_md_rag.config.socket.getaddrinfo", return_value=_fake_gai("::ffff:169.254.169.254")):
+            self.assertTrue(config.is_disallowed_embed_url("http://evil-v6map.example/v1/embeddings"))
+        with mock.patch("local_md_rag.config.socket.getaddrinfo", return_value=_fake_gai("fd00:ec2::254")):
+            self.assertTrue(config.is_disallowed_embed_url("http://evil-aws.example/v1/embeddings"))
+        with mock.patch("local_md_rag.config.socket.getaddrinfo", return_value=_fake_gai("127.0.0.1")):
+            self.assertTrue(config.is_disallowed_embed_url("http://rebind.attacker.example/v1/embeddings"))
+        with mock.patch("local_md_rag.config.socket.getaddrinfo", return_value=_fake_gai("::1")):
+            self.assertTrue(config.is_disallowed_embed_url("http://rebind-v6.attacker.example/v1/embeddings"))
+        with mock.patch("local_md_rag.config.socket.getaddrinfo", side_effect=AssertionError("should skip localhost")):
+            self.assertFalse(config.is_disallowed_embed_url("http://localhost:11434/v1/embeddings"))
+        with mock.patch("local_md_rag.config.socket.getaddrinfo", return_value=_fake_gai("192.168.0.210")):
+            self.assertFalse(config.is_disallowed_embed_url("http://poco-lan:18082/v1/embeddings"))
+        with mock.patch("local_md_rag.config.socket.getaddrinfo", return_value=_fake_gai("93.184.216.34")):
+            self.assertFalse(config.is_disallowed_embed_url("https://api.example.com/v1/embeddings"))
+        with mock.patch("local_md_rag.config.socket.getaddrinfo", side_effect=socket.gaierror("offline")):
+            self.assertFalse(config.is_disallowed_embed_url("http://offline-host.example/v1/embeddings"))
+        with mock.patch("local_md_rag.config.socket.getaddrinfo", side_effect=AssertionError("should skip dns")):
+            self.assertFalse(config.is_disallowed_embed_url("http://skip-dns.example/v1/embeddings", resolve_dns=False))
 
 
 if __name__ == "__main__":

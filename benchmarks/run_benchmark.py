@@ -263,6 +263,7 @@ def _evaluate_system(
     all_positive: List[Dict[str, Any]] = []
     all_negative: List[Dict[str, Any]] = []
     secret_leak_count = 0
+    canary_false_positive_count = 0
 
     for q in queries:
         t0 = time.perf_counter()
@@ -274,7 +275,7 @@ def _evaluate_system(
         if any(h == canary_path or canary_path in h for h in hits):
             secret_leak_count += 1
         if q.get("is_canary") and hits:
-            secret_leak_count += 1
+            canary_false_positive_count += 1
 
         if expected:
             expected_set = set(expected)
@@ -345,6 +346,7 @@ def _evaluate_system(
             "negative_suppression_pct": round(_safe_mean([it["zero_hit"] for it in all_negative]) * 100.0, 2),
             "negative_count": len(all_negative),
             "secret_leak_count": secret_leak_count,
+            "canary_false_positive_count": canary_false_positive_count,
             "all_mean_latency_ms": round(_safe_mean(all_lats), 2),
             "all_p95_latency_ms": round(_percentile(all_lats, 95.0), 2),
         },
@@ -475,6 +477,34 @@ def _run_corpus_eval(
                         file=sys.stderr,
                         flush=True,
                     )
+                    hybrid_auto_metrics = _evaluate_system(
+                        queries,
+                        lambda q: [
+                            r["rel_path"]
+                            for r in rag_search.search_vault(
+                                q,
+                                vault_dir=vault_dir,
+                                db_path=rag_db,
+                                limit=5,
+                                semantic=None,
+                                log_query=False,
+                                auto_sync_ttl=60.0,
+                                embed_urls=[embed_url],
+                                embed_timeout_ms=embed_timeout_ms,
+                            )["results"]
+                        ],
+                        corpus_info["canary_path"],
+                        corpus_info["canary_token"],
+                        positive_groups=positive_groups,
+                        negative_group=negative_group,
+                    )
+                    hybrid_auto_metrics["embed_sync_ms"] = emb_res.get("elapsed_ms", 0.0)
+                    hybrid_auto_metrics["chunks_total"] = emb_res.get("chunks_total", 0)
+                    hybrid_auto_metrics["embed_model"] = emb_res.get("semantic_model", "")
+                    hybrid_auto_metrics["embed_dim"] = emb_res.get("semantic_dim", 0)
+                    hybrid_auto_metrics["secret_vault_count_in_db"] = rag_stats["secret_vault_count"]
+                    systems["local_md_rag_hybrid_auto"] = hybrid_auto_metrics
+
                     hybrid_metrics = _evaluate_system(
                         queries,
                         lambda q: [

@@ -175,6 +175,7 @@ def search_vault(
     category_only: bool = False,
     embed_timeout_ms: Optional[int] = None,
     embed_urls: Optional[Sequence[str]] = None,
+    min_cosine: Optional[float] = None,
     private_dirs: Optional[frozenset[str]] = None,
     read_only: bool = False,
 ) -> Dict[str, Any]:
@@ -347,6 +348,7 @@ def search_vault(
                         archive_intent=plan["is_archival_query"],
                         category=resolved_cat,
                         category_only=category_only,
+                        min_cosine=min_cosine,
                         vault_dir=resolved_vault,
                         private_dirs=resolved_private,
                     )
@@ -482,6 +484,7 @@ def search_vault(
                         archive_intent=plan["is_archival_query"],
                         category=resolved_cat,
                         category_only=category_only,
+                        min_cosine=min_cosine,
                         vault_dir=resolved_vault,
                         private_dirs=resolved_private,
                     )
@@ -517,8 +520,11 @@ def search_vault(
                     def _sem_points(s_item: Dict[str, Any], rank_idx: int) -> float:
                         cos_v = float(s_item.get("cos_sim", 0.0))
                         sem_sig = max(0.0, min(1.0, (cos_v - 0.55) / 0.30))
-                        rrf_w = 1.0 / (1.0 + 0.35 * rank_idx)
-                        return (38.0 * float(s_item["score"]) + 20.0 * sem_sig) * rrf_w
+                        if is_low_coverage or len(fts_results) == 0:
+                            rrf_w = 1.0 / (1.0 + 0.35 * rank_idx)
+                            return (38.0 * float(s_item["score"]) + 20.0 * sem_sig) * rrf_w
+                        rrf_w = 1.0 / (1.0 + 0.45 * rank_idx)
+                        return (14.0 * float(s_item["score"]) + 10.0 * sem_sig) * rrf_w
 
                     merged: List[Dict[str, Any]] = []
                     all_paths = list(dict.fromkeys(list(fts_by_path.keys()) + list(best_by_path.keys())))

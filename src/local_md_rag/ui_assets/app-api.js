@@ -2,7 +2,9 @@
 
 // Shared API client (token capture, headers, 401 retry) and safe DOM/render helpers.
 
-export var API_BASE = (window.location.pathname || "/")
+export var API_BASE = (typeof window !== "undefined" && window.location && window.location.pathname
+  ? window.location.pathname
+  : "/")
   .replace(/\/index\.html$/, "")
   .replace(/\/+$/, "");
 
@@ -153,6 +155,7 @@ export function setAuthToken(tok) {
 }
 
 export function captureAuthTokenFromHash() {
+  if (typeof window === "undefined" || !window.location) return;
   var hash = window.location.hash || "";
   if (hash.indexOf("#token=") !== 0) return;
   var raw = hash.slice("#token=".length);
@@ -236,9 +239,10 @@ export function apiPost(path, payload) {
   );
 }
 
-captureAuthTokenFromHash();
+if (typeof window !== "undefined") captureAuthTokenFromHash();
 
 export function getQueryParam(name) {
+  if (typeof window === "undefined" || !window.location) return null;
   try {
     return new URLSearchParams(window.location.search).get(name);
   } catch (e) {
@@ -247,6 +251,7 @@ export function getQueryParam(name) {
 }
 
 export function setQueryParam(name, value) {
+  if (typeof window === "undefined" || !window.location) return;
   try {
     var params = new URLSearchParams(window.location.search);
     if (value === null || value === undefined || value === "") params.delete(name);

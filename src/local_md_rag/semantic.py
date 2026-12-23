@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import operator
+import os
 import socket
 import sqlite3
 import struct
@@ -856,6 +857,33 @@ def _tier_multiplier(tier: str, archive_intent: bool) -> float:
     return 1.0
 
 
+DEFAULT_MIN_COSINE = 0.42
+
+
+def get_min_cosine(override: Optional[float] = None) -> float:
+    """Resolve minimum cosine similarity cutoff: override > MD_RAG_MIN_COSINE > DEFAULT_MIN_COSINE."""
+    val: Optional[float] = None
+    if override is not None:
+        try:
+            val = float(override)
+        except (TypeError, ValueError):
+            val = DEFAULT_MIN_COSINE
+    else:
+        env_raw = os.environ.get("MD_RAG_MIN_COSINE", "").strip()
+        if env_raw:
+            try:
+                val = float(env_raw)
+            except ValueError:
+                val = DEFAULT_MIN_COSINE
+        else:
+            val = DEFAULT_MIN_COSINE
+    if val < 0.0:
+        return 0.0
+    if val > 1.0:
+        return 1.0
+    return val
+
+
 def search_semantic_chunks(
     conn: sqlite3.Connection,
     query_vec: Sequence[float],
@@ -867,6 +895,7 @@ def search_semantic_chunks(
     archive_intent: bool = False,
     category: Optional[str] = None,
     category_only: bool = False,
+    min_cosine: Optional[float] = None,
     vault_dir: Optional[Path] = None,
     private_dirs: Optional[Collection[str]] = None,
 ) -> List[Dict[str, Any]]:
@@ -947,10 +976,14 @@ def search_semantic_chunks(
         mul = operator.mul
         sims = [sum(map(mul, q_tuple, unpack_fn(r[4]))) for r in filtered_rows]
 
+    eff_min_cos = get_min_cosine(min_cosine)
     candidates: List[Tuple[int, str, str, str, float, float, Optional[Dict[str, float]]]] = []
     for r, cos_sim in zip(filtered_rows, sims):
         cos_f = float(cos_sim)
-        if cos_f < 0.20 and not category_only:
+        if category_only:
+            if cos_f < 0.20:
+                continue
+        elif cos_f < eff_min_cos:
             continue
         top_cat = str(r[5] or "")
         cat_scores: Optional[Dict[str, float]] = None

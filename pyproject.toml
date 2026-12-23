@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-md-rag"
-version = "0.3.0"
+version = "0.3.1"
 description = "Local Markdown AI memory layer for Claude Code, Cursor & Codex — zero-dependency KO/EN SQLite FTS5, 2-Tier auto-rotating worklogs, stdio MCP server & 3D Observatory."
 readme = "README.md"
 license = { file = "LICENSE" }

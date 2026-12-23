@@ -142,6 +142,9 @@ jobs:
         run: |
           for f in src/local_md_rag/ui_assets/*.js; do node --check "$f"; done
 
+      - name: Run UI JS unit tests
+        run: node --test tests/js/*.test.mjs
+
       - name: Unit tests with coverage gate
         env:
           PYTHONPATH: src
