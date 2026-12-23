@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-md-rag"
+version = "0.1.0"
+description = "Zero-dependency local Markdown RAG & auto-rotating AI memory with SQLite FTS5, optional OpenAI-compatible hybrid vectors, and a built-in stdio MCP server."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [
+    { name = "local-md-rag contributors" }
+]
+keywords = [
+    "rag",
+    "markdown",
+    "obsidian",
+    "sqlite",
+    "fts5",
+    "mcp",
+    "ai-memory",
+    "semantic-search",
+    "ollama",
+    "zero-dependency",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Text Processing :: Indexing",
+]
+dependencies = []
+
+[project.optional-dependencies]
+numpy = ["numpy>=1.24"]
+
+[project.urls]
+Homepage = "https://github.com/s2wgood-cpu/local-md-rag"
+Repository = "https://github.com/s2wgood-cpu/local-md-rag"
+Issues = "https://github.com/s2wgood-cpu/local-md-rag/issues"
+
+[project.scripts]
+md-rag-search = "local_md_rag.search:main"
+md-rag-log = "local_md_rag.log_append:main"
+md-rag-audit = "local_md_rag.auditor:main"
+md-rag-mcp = "local_md_rag.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

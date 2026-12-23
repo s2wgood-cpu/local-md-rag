@@ -1,0 +1,184 @@
+# local-md-rag
+
+**Zero-dependency local Markdown RAG & auto-rotating AI memory for Claude Code, Cursor, Codex, Gemini CLI, and Obsidian.**
+
+Works 100% offline with SQLite FTS5 out of the box — optionally upgrades to hybrid float16 vector search with any OpenAI-compatible `/v1/embeddings` server (Ollama, `llama.cpp`, LM Studio, vLLM, OpenAI).
+
+[English](README.md) · [한국어](README.ko.md) · [Architecture](docs/ARCHITECTURE.md) · [Agent Rules Templates](docs/AGENT_RULES_TEMPLATE.md)
+
+---
+
+## Why `local-md-rag`?
+
+- **Zero external pip dependencies**: 100% Python 3.9+ stdlib (`sqlite3`, `urllib`, `struct`, `json`). Optional `numpy` accelerates vector dot products when installed.
+- **Cross-platform (macOS / Linux / Windows)**: Safe file locking via `fcntl.flock` on POSIX and `msvcrt.locking` on Windows.
+- **Markdown as Single Source of Truth (SSOT)**: Delete `.local-md-rag/index.db` anytime and rebuild cleanly from plain Markdown files. Works standalone or inside an Obsidian vault.
+- **2-Tier Auto-Rotating Worklogs**: Prevents AI memory bloat automatically. Active logs keep a compact `## Active State` snapshot plus the newest 8 entries (`<= 18KB`); older entries rotate losslessly to `_prev.md` (Tier 1) and split into `_YYYY-MM.md` once `_prev.md` exceeds 50 entries or `80KB` (Tier 2).
+- **Bilingual English + Korean Hybrid FTS5**: Unicode NFC normalization, identifier splitting (`snake_case`, `kebab-case`, `camelCase`), Korean particle stripping + 2-grams, and multi-field BM25 weighting with tier and recency boosts.
+- **Optional Hybrid Float16 Vector Search**: Connects to any OpenAI-compatible `/v1/embeddings` endpoint with `plain`, `embeddinggemma`, or `e5` prompt formatting. Zero HTTP calls when disabled or when FTS5 already has a strong hit (`score >= 28.0`); auto-rescues weak/zero FTS5 queries and falls back silently on timeout or offline servers.
+- **Strict Private Vault Isolation**: Directories in `MD_RAG_PRIVATE_DIRS` (defaults always include `private-vault`, `.private`, `.local-md-rag`, `.obsidian`, `.trash`, `.git`, `node_modules`, `__pycache__`) are hard-excluded on both lexical and symlink-resolved paths at walk, read, index, search, embedding, and audit time.
+- **Built-in Stdio MCP Server**: Pure stdlib JSON-RPC 2.0 MCP server exposing `search_memory`, `search_chunks`, `append_worklog`, `audit_vault`, and `vault_stats`.
+
+---
+
+## 60-Second Quickstart
+
+### Option A: Editable Install
+
+```bash
+git clone https://github.com/s2wgood-cpu/local-md-rag.git
+cd local-md-rag
+pip install -e .
+
+# 1. Search the bundled starter vault (100% offline SQLite FTS5)
+md-rag-search "oom memory worker" --vault ./starter-vault
+
+# 2. Extract precision ##/### section chunks (saves agent tokens)
+md-rag-search "redis cache" --chunks --vault ./starter-vault
+
+# 3. Verify index stats (secret_vault_count is always 0)
+md-rag-search --stats --vault ./starter-vault
+
+# 4. Run the read-only vault health auditor
+md-rag-audit --vault ./starter-vault
+
+# 5. Append a worklog entry (creates/updates Active State + Auto-Rotates)
+md-rag-log --vault ./starter-vault -m sample-api \
+  -t "Add connection pool cap" --agent "claude-code" \
+  --state-add '- **DB Pool**: max 20 connections with 5s timeout' \
+  -b $'- **Change**: Set SQLAlchemy pool_size=20 and pool_timeout=5\n- **Gotcha**: Burst traffic leaked idle connections under old defaults\n- **Verify**: Staging soak test held steady at 14 active connections'
+```
+
+### Option B: Zero-Install (No `pip` Required)
+
+```bash
+PYTHONPATH=src python3 -m local_md_rag.search "oom memory" --vault ./starter-vault
+PYTHONPATH=src python3 -m local_md_rag.auditor --vault ./starter-vault
+PYTHONPATH=src python3 -m local_md_rag.log_append --vault ./starter-vault --help
+PYTHONPATH=src python3 -m local_md_rag.mcp_server --vault ./starter-vault
+```
+
+---
+
+## MCP Server Setup (1-Line & Config Snippets)
+
+The built-in stdio MCP server (`md-rag-mcp`) exposes 5 tools:
+
+| Tool | Purpose |
+| :--- | :--- |
+| `search_memory` | Ranked note search (FTS5 + optional semantic rescue) |
+| `search_chunks` | Token-saving `##`/`###` section retrieval with line ranges |
+| `append_worklog` | Lock-safe Newest-First log append + `state_add` + `demote` + 2-Tier Auto-Rotate |
+| `audit_vault` | Read-only check for orphans, broken wikilinks, oversized logs, and ordering |
+| `vault_stats` | Note counts, chunk counts, category distribution, and private exclusion check |
+
+### Claude Code
+
+```bash
+claude mcp add local-md-rag -- md-rag-mcp --vault /path/to/your-vault
+```
+
+### Claude Desktop (`claude_desktop_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "local-md-rag": {
+      "command": "md-rag-mcp",
+      "args": ["--vault", "/path/to/your-vault"]
+    }
+  }
+}
+```
+
+### Cursor (`.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "local-md-rag": {
+      "command": "md-rag-mcp",
+      "args": ["--vault", "/path/to/your-vault"]
+    }
+  }
+}
+```
+
+*(If running without `pip install`, set `"command": "python3"`, `"args": ["-m", "local_md_rag.mcp_server", "--vault", "/path/to/your-vault"]`, and `"env": {"PYTHONPATH": "/path/to/local-md-rag/src"}`.)*
+
+---
+
+## Optional Hybrid Vector Search (`/v1/embeddings`)
+
+By default, `MD_RAG_EMBED_URL` is empty and **no network requests are ever made**. To enable hybrid float16 chunk vectors, configure any OpenAI-compatible server:
+
+### Ollama (`nomic-embed-text`)
+
+```bash
+ollama pull nomic-embed-text
+export MD_RAG_EMBED_URL="http://localhost:11434/v1"
+export MD_RAG_EMBED_MODEL="nomic-embed-text"
+export MD_RAG_EMBED_PROMPT_STYLE="plain"
+md-rag-search --embed-sync --vault ./starter-vault
+```
+
+### `llama.cpp` (`EmbeddingGemma 2`)
+
+```bash
+export MD_RAG_EMBED_URL="http://localhost:18082"
+export MD_RAG_EMBED_PROMPT_STYLE="embeddinggemma"
+md-rag-search --embed-sync --vault ./starter-vault
+```
+
+### OpenAI (`text-embedding-3-small`)
+
+```bash
+export MD_RAG_EMBED_URL="https://api.openai.com/v1"
+export MD_RAG_EMBED_MODEL="text-embedding-3-small"
+export MD_RAG_EMBED_API_KEY="sk-your-key"
+export MD_RAG_EMBED_PROMPT_STYLE="plain"
+md-rag-search --embed-sync --vault ./starter-vault
+```
+
+### Strict Category Filtering & Fallback
+
+```bash
+# Filter strictly to a single universal domain category (infra, dev, incident, docs, product, research)
+md-rag-search "memory leak" --category incident --category-only --vault ./starter-vault
+
+# Force pure FTS5 even when an embedding endpoint is configured
+md-rag-search "redis cache" --no-semantic --vault ./starter-vault
+```
+
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `MD_RAG_VAULT` | `./starter-vault` (if present) else CWD | Vault root directory (`--vault` overrides) |
+| `MD_RAG_DB` | `<vault>/.local-md-rag/index.db` | SQLite index path (`chmod 0600` on POSIX) |
+| `MD_RAG_PRIVATE_DIRS` | *(merged with defaults)* | Extra comma-separated excluded folder names. Defaults always include `private-vault`, `.private`, `.local-md-rag`, `.obsidian`, `.trash`, `.git`, `node_modules`, `__pycache__` |
+| `MD_RAG_WORKLOG_DIR` | `work-logs` *(auto-detects `작업-로그`)* | Worklog root directory inside vault |
+| `MD_RAG_EMBED_URL` | `""` *(offline)* | Single OpenAI-compatible base URL or `/v1/embeddings` URL |
+| `MD_RAG_EMBED_URLS` | `""` *(offline)* | Comma-separated failover embedding URLs |
+| `MD_RAG_EMBED_API_KEY` | `""` | Optional Bearer token for embedding API |
+| `MD_RAG_EMBED_MODEL` | `""` | Optional `"model"` payload field (omitted if empty) |
+| `MD_RAG_EMBED_PROMPT_STYLE` | `plain` | `plain`, `embeddinggemma`, or `e5` |
+| `MD_RAG_EMBED_TIMEOUT_MS` | `800` | Query embedding timeout budget in milliseconds |
+| `MD_RAG_NO_SEMANTIC` | `""` | Set to `1` to disable all semantic HTTP calls |
+| `MD_RAG_NO_LOG` | `""` | Set to `1` to disable query telemetry in `query_log` |
+
+---
+
+## Running Tests
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+---
+
+## License
+
+[MIT License](LICENSE) — Copyright (c) 2026 local-md-rag contributors.

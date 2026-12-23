@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+
+# Packaging / Build
+dist/
+build/
+*.egg-info/
+.eggs/
+
+# SQLite / Local Index
+*.db
+*.db-wal
+*.db-shm
+.local-md-rag/
+
+# Environment / OS
+.env
+.env.*
+.DS_Store
+Thumbs.db
+
+# Test / Coverage
+.pytest_cache/
+.coverage
+htmlcov/

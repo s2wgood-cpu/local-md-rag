@@ -1,0 +1,314 @@
+"""Tests for optional OpenAI-compatible hybrid vector search with local mock HTTP server."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List
+from unittest import mock
+
+from local_md_rag import config, search, semantic
+
+
+def _deterministic_vec(text: str) -> List[float]:
+    """Produce a 6D deterministic unit vector aligned with universal domain keywords."""
+    low = text.lower()
+    buckets = [
+        # 0: infra
+        ("server", "linux", "docker", "kubernetes", "ssh", "networking", "storage", "cpu", "ram", "hardware", "deployment", "인프라", "서버"),
+        # 1: dev
+        ("software", "programming", "code", "api", "backend", "frontend", "database", "python", "automation", "cli", "testing", "mcp", "개발", "자동화"),
+        # 2: incident
+        ("incident", "outage", "troubleshoot", "error", "exception", "bug", "crash", "oom", "memory leak", "out of memory", "timeout", "latency", "recovery", "장애", "오류", "에러", "버그", "sigkill", "137"),
+        # 3: docs
+        ("documentation", "guide", "specification", "architecture", "rules", "policy", "onboarding", "runbook", "checklist", "readme", "문서", "가이드", "규칙"),
+        # 4: product
+        ("product", "growth", "marketing", "content", "seo", "analytics", "pricing", "launch", "roadmap", "blog", "프로덕트", "마케팅", "블로그"),
+        # 5: research
+        ("research", "notes", "analysis", "benchmark", "evaluation", "experiment", "study", "paper", "comparison", "prototype", "리서치", "분석", "연구"),
+    ]
+    vec = [0.05] * 6
+    for idx, kws in enumerate(buckets):
+        for kw in kws:
+            if kw in low:
+                vec[idx] += 1.0
+    norm = math.sqrt(sum(v * v for v in vec))
+    return [v / norm for v in vec]
+
+
+class _MockEmbedState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.requests: List[Dict[str, Any]] = []
+        self.delay_s: float = 0.0
+        self.fail_long_once: bool = False
+        self.failed_once: bool = False
+
+    def reset(self) -> None:
+        with self.lock:
+            self.requests.clear()
+            self.delay_s = 0.0
+            self.fail_long_once = False
+            self.failed_once = False
+
+
+def _start_mock_server(state: _MockEmbedState) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            payload = json.loads(raw)
+            with state.lock:
+                state.requests.append(
+                    {
+                        "path": self.path,
+                        "auth": self.headers.get("Authorization", ""),
+                        "payload": payload,
+                    }
+                )
+                delay = state.delay_s
+                should_fail_long = state.fail_long_once and not state.failed_once
+                inp = payload.get("input", "")
+                if should_fail_long and isinstance(inp, str) and len(inp) > 220:
+                    state.failed_once = True
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"context length exceeded"}')
+                    return
+
+            if delay > 0:
+                time.sleep(delay)
+
+            inputs = inp if isinstance(inp, list) else [inp]
+            data = [
+                {"index": i, "embedding": _deterministic_vec(str(txt))}
+                for i, txt in enumerate(inputs)
+            ]
+            body = json.dumps({"data": data}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+class TestSemanticEngine(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.state = _MockEmbedState()
+        cls.server = _start_mock_server(cls.state)
+        port = cls.server.server_address[1]
+        cls.base_url = f"http://127.0.0.1:{port}"
+        cls.v1_url = f"http://127.0.0.1:{port}/v1"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self) -> None:
+        self.state.reset()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.vault = Path(self._tmp.name) / "vault"
+        self.db = Path(self._tmp.name) / "index.db"
+        (self.vault / "knowledge").mkdir(parents=True)
+        (self.vault / "knowledge" / "incident-oom.md").write_text(
+            "---\n"
+            "title: Outage Recovery Runbook\n"
+            "tags: [incident, crash]\n"
+            "updated: 2026-12-20\n"
+            "---\n\n"
+            "# Outage Recovery\n\n"
+            "## Kernel Crash Diagnosis\n\n"
+            "When a service hits exit code 137 or SIGKILL due to memory leak or crash, inspect outage logs immediately.\n\n"
+            "```bash\n"
+            "## fake heading inside code fence\n"
+            "dmesg | grep -i sigkill\n"
+            "```\n\n"
+            "### Recovery Step\n\n"
+            "Restart after fixing the bug and verifying latency recovery.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "knowledge" / "product-seo.md").write_text(
+            "---\n"
+            "title: Content SEO Strategy\n"
+            "tags: [product, seo, blog]\n"
+            "updated: 2026-12-19\n"
+            "---\n\n"
+            "# Content SEO Strategy\n\n"
+            "## Launch Roadmap\n\n"
+            "Improve blog content marketing, pricing analytics, and user growth roadmap for product launch.\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_url_normalization_no_duplicate_v1(self) -> None:
+        self.assertEqual(config.normalize_embed_endpoint("http://localhost:18082"), "http://localhost:18082/v1/embeddings")
+        self.assertEqual(config.normalize_embed_endpoint("http://localhost:11434/v1"), "http://localhost:11434/v1/embeddings")
+        self.assertEqual(config.normalize_embed_endpoint("http://localhost:11434/v1/"), "http://localhost:11434/v1/embeddings")
+        self.assertEqual(
+            config.normalize_embed_endpoint("http://localhost:11434/v1/embeddings"),
+            "http://localhost:11434/v1/embeddings",
+        )
+        self.assertEqual(config.normalize_embed_endpoint("https://api.openai.com/v1"), "https://api.openai.com/v1/embeddings")
+
+    def test_prompt_styles_and_auth_model_payload(self) -> None:
+        self.assertEqual(semantic.format_query_prompt("hello", style="plain"), "hello")
+        self.assertEqual(semantic.format_query_prompt("hello", style="embeddinggemma"), "task: search result | query: hello")
+        self.assertEqual(semantic.format_query_prompt("hello", style="e5"), "query: hello")
+        self.assertTrue(semantic.format_document_prompt("Title", "Body text", style="embeddinggemma").startswith("title: Title | text: "))
+        self.assertTrue(semantic.format_document_prompt("Title", "Body text", style="e5").startswith("passage: "))
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MD_RAG_EMBED_URL": self.v1_url,
+                "MD_RAG_EMBED_API_KEY": "test-bearer-123",
+                "MD_RAG_EMBED_MODEL": "nomic-embed-text",
+                "MD_RAG_EMBED_PROMPT_STYLE": "e5",
+            },
+        ):
+            vec, used = semantic.embed_query_fast("crash bug")
+            self.assertIsNotNone(vec)
+            self.assertEqual(used, f"{self.v1_url}/embeddings")
+            req = self.state.requests[-1]
+            self.assertEqual(req["path"], "/v1/embeddings")
+            self.assertEqual(req["auth"], "Bearer test-bearer-123")
+            self.assertEqual(req["payload"]["model"], "nomic-embed-text")
+            self.assertEqual(req["payload"]["input"], "query: crash bug")
+
+    def test_chunking_line_accuracy_and_code_fence_ignore(self) -> None:
+        raw = (self.vault / "knowledge" / "incident-oom.md").read_text(encoding="utf-8")
+        chunks = semantic.chunk_markdown_sections(raw, title="Outage Recovery Runbook")
+        headings = [c["heading"] for c in chunks]
+        self.assertIn("Kernel Crash Diagnosis", headings)
+        self.assertIn("Kernel Crash Diagnosis > Recovery Step", headings)
+        self.assertFalse(any("fake heading" in h for h in headings))
+
+        lines = raw.splitlines()
+        diag = next(c for c in chunks if c["heading"] == "Kernel Crash Diagnosis")
+        self.assertEqual(lines[diag["line_start"] - 1], "## Kernel Crash Diagnosis")
+        self.assertGreaterEqual(diag["line_end"], diag["line_start"])
+
+    def test_float16_roundtrip_and_shrink_retry(self) -> None:
+        orig = [1.0, 2.0, -3.0, 0.5]
+        blob = semantic.pack_f16(orig)
+        self.assertEqual(len(blob), 8)  # 4 * 2 bytes
+        unpacked = semantic.unpack_f16(blob, 4)
+        norm_orig = semantic.l2_normalize(orig)
+        self.assertAlmostEqual(semantic.dot_product(norm_orig, unpacked), 1.0, places=3)
+
+        self.state.fail_long_once = True
+        vecs = semantic._post_embeddings(self.base_url, "crash " + ("x" * 300), timeout_s=2.0)
+        self.assertEqual(len(vecs), 1)
+        self.assertGreaterEqual(len(self.state.requests), 2)
+
+    def test_incremental_hash_skip_and_reindex_preservation(self) -> None:
+        env = {"MD_RAG_EMBED_URL": self.base_url, "MD_RAG_EMBED_PROMPT_STYLE": "plain"}
+        with mock.patch.dict(os.environ, env):
+            r1 = semantic.sync_embeddings(self.vault, self.db, batch_size=2)
+            self.assertTrue(r1["ok"])
+            self.assertGreater(r1["chunks_embedded"], 0)
+
+            r2 = semantic.sync_embeddings(self.vault, self.db, batch_size=2)
+            self.assertEqual(r2["chunks_embedded"], 0)
+            self.assertEqual(r2["notes_skipped"], 2)
+
+            # Force FTS5 reindex must preserve chunk_embeddings
+            search.sync_index(self.vault, self.db, force=True, auto_sync_ttl=0.0)
+            stats = search.get_index_stats(self.db, vault_dir=self.vault)
+            self.assertEqual(stats["total_chunks"], r1["chunks_embedded"])
+
+    def test_auto_rescue_vs_zero_http_on_strong_fts_and_strict_category(self) -> None:
+        # Add realistic corpus size so SQLite BM25 IDF separates exact matches (>=28) from weak hits (<28)
+        for i in range(20):
+            (self.vault / "knowledge" / f"filler-{i:02d}.md").write_text(
+                f"# Filler Note {i}\n\nUnrelated gardening and cooking notes entry {i}.\n",
+                encoding="utf-8",
+            )
+        env = {"MD_RAG_EMBED_URL": self.base_url, "MD_RAG_EMBED_PROMPT_STYLE": "plain"}
+        with mock.patch.dict(os.environ, env):
+            semantic.sync_embeddings(
+                self.vault,
+                self.db,
+                batch_size=2,
+                rel_paths=["knowledge/incident-oom.md", "knowledge/product-seo.md"],
+            )
+
+            # Strong FTS5 hit (>= 28.0): must make 0 HTTP calls
+            self.state.reset()
+            strong = search.search_vault(
+                "Outage Recovery Runbook Kernel Crash Diagnosis",
+                vault_dir=self.vault,
+                db_path=self.db,
+                log_query=False,
+            )
+            self.assertGreaterEqual(strong["results"][0]["score"], 28.0)
+            self.assertEqual(strong["semantic_status"], "skipped_fts_strong")
+            self.assertEqual(len(self.state.requests), 0)
+
+            # Weak/zero FTS5 hit (< 28.0): must auto-rescue via HTTP
+            self.state.reset()
+            weak = search.search_vault(
+                "nonexistenttoken troubleshooting outage",
+                vault_dir=self.vault,
+                db_path=self.db,
+                log_query=False,
+            )
+            self.assertTrue(weak["semantic_status"].startswith("rescue:"))
+            self.assertGreater(len(self.state.requests), 0)
+            self.assertGreaterEqual(weak["count"], 1)
+
+            # Strict --category-only filter: 0 foreign category leaks
+            filtered = search.search_vault(
+                "roadmap seo launch crash",
+                vault_dir=self.vault,
+                db_path=self.db,
+                category="incident",
+                category_only=True,
+                chunks=True,
+                log_query=False,
+            )
+            self.assertGreaterEqual(filtered["count"], 1)
+            for item in filtered["results"]:
+                self.assertEqual(item["top_category"], "incident")
+
+    def test_offline_timeout_fallback(self) -> None:
+        env = {"MD_RAG_EMBED_URL": self.base_url}
+        with mock.patch.dict(os.environ, env):
+            semantic.sync_embeddings(self.vault, self.db, batch_size=2)
+            self.state.reset()
+            self.state.delay_s = 0.5
+            res = search.search_vault(
+                "crash sigkill",
+                vault_dir=self.vault,
+                db_path=self.db,
+                semantic=True,
+                embed_timeout_ms=60,
+                log_query=False,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["semantic_status"].startswith("fallback:"))
+            self.assertGreaterEqual(res["count"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
