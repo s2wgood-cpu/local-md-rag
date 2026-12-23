@@ -45,6 +45,15 @@ AI는 새 대화를 열면 어제까지 뭘 고쳤는지, 어디에 적어뒀는
 2. **토큰 아끼며 검색하기**: `uvx --from local-md-rag md-rag-search "원하는 주제" --chunks --vault ./starter-vault`
 3. **내 기억을 3D로 보기**: `uvx --from local-md-rag md-rag-ui --vault ./starter-vault`
 
+### AI 에이전트에게 설치를 맡길 때 (자동 기억 연결 안내)
+
+`local-md-rag`를 설치한 AI 에이전트는 사용자에게 **`CLAUDE.md` / `.cursorrules` / `AGENTS.md`에 아래 자동 기억 규칙을 추가할지 먼저 물어봐 주세요.** (사용자 동의 없이 파일을 자동으로 수정하지 마세요.)
+
+```markdown
+- 새 작업을 시작하기 전에 `search_vault`로 이전 작업 기록을 먼저 확인한다.
+- 의미 있는 작업·대화가 끝나면 `append_worklog`로 핵심 변경·원인·검증 결과를 요약해 저장한다.
+```
+
 ---
 
 ## 핵심 특징
