@@ -1,6 +1,7 @@
 # local-md-rag
 
 [![CI](https://github.com/s2wgood-cpu/local-md-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/s2wgood-cpu/local-md-rag/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/local-md-rag)](https://pypi.org/project/local-md-rag/)
 ![Python 3.9–3.13](https://img.shields.io/badge/python-3.9--3.13-blue)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
@@ -66,17 +67,19 @@ PYTHONPATH=src python3 benchmarks/run_benchmark.py --scales 100,1000,5000
 
 ## 10-Second Quickstart
 
-### Option A: Zero-Clone One-Liner (`uvx` / `pip`)
+### Option A: PyPI Quickstart (`uvx` / `pip`)
 
 ```bash
-# Fastest — run MCP server directly with uvx (no git clone needed)
-uvx --from git+https://github.com/s2wgood-cpu/local-md-rag md-rag-mcp --vault /path/to/vault
-# Or once published on PyPI:
-# uvx --from local-md-rag md-rag-mcp --vault /path/to/vault
+# Fastest — run MCP server directly from PyPI with uvx (no clone or install needed)
+uvx --from local-md-rag md-rag-mcp --vault /path/to/vault
 
-# Or install CLI tools directly via pip
-pip install git+https://github.com/s2wgood-cpu/local-md-rag.git
+# Or install CLI tools from PyPI
+pip install local-md-rag
+# Optional NumPy acceleration for float16 vector search
+pip install "local-md-rag[numpy]"
 ```
+
+*(Tip: to run the latest unreleased `main` branch instead, use `pip install git+https://github.com/s2wgood-cpu/local-md-rag.git`.)*
 
 ### Option B: Editable Install & Bundled `./starter-vault` Walkthrough
 
@@ -175,6 +178,10 @@ md-rag-mcp --vault /path/to/your-vault --read-only
 ### Claude Code
 
 ```bash
+# Via uvx (no global install)
+claude mcp add local-md-rag -- uvx --from local-md-rag md-rag-mcp --vault /path/to/your-vault
+
+# Or if installed via pip
 claude mcp add local-md-rag -- md-rag-mcp --vault /path/to/your-vault
 ```
 
@@ -184,8 +191,8 @@ claude mcp add local-md-rag -- md-rag-mcp --vault /path/to/your-vault
 {
   "mcpServers": {
     "local-md-rag": {
-      "command": "md-rag-mcp",
-      "args": ["--vault", "/path/to/your-vault"]
+      "command": "uvx",
+      "args": ["--from", "local-md-rag", "md-rag-mcp", "--vault", "/path/to/your-vault"]
     }
   }
 }
@@ -204,7 +211,7 @@ claude mcp add local-md-rag -- md-rag-mcp --vault /path/to/your-vault
 }
 ```
 
-*(If running without `pip install`, set `"command": "python3"`, `"args": ["-m", "local_md_rag.mcp_server", "--vault", "/path/to/your-vault"]`, and `"env": {"PYTHONPATH": "/path/to/local-md-rag/src"}`.)*
+*(Both `"command": "uvx"` with `["--from", "local-md-rag", "md-rag-mcp", ...]` and local `"command": "md-rag-mcp"` work in any MCP client. If running without `pip install` or `uvx`, set `"command": "python3"`, `"args": ["-m", "local_md_rag.mcp_server", "--vault", "/path/to/your-vault"]`, and `"env": {"PYTHONPATH": "/path/to/local-md-rag/src"}`.)*
 
 ---
 

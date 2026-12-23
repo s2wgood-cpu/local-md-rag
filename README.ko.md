@@ -1,6 +1,7 @@
 # local-md-rag
 
 [![CI](https://github.com/s2wgood-cpu/local-md-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/s2wgood-cpu/local-md-rag/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/local-md-rag)](https://pypi.org/project/local-md-rag/)
 ![Python 3.9–3.13](https://img.shields.io/badge/python-3.9--3.13-blue)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
@@ -73,17 +74,19 @@ PYTHONPATH=src python3 benchmarks/run_benchmark.py --scales 100,1000,5000
 
 ## 10초 빠른 시작
 
-### 방법 A: 클론 없는 원라이너 (`uvx` / `pip`)
+### 방법 A: PyPI 빠른 설치 (`uvx` / `pip`)
 
 ```bash
-# 가장 빠른 방법 — git clone 없이 uvx로 MCP 서버 즉시 실행
-uvx --from git+https://github.com/s2wgood-cpu/local-md-rag md-rag-mcp --vault /path/to/vault
-# PyPI 배포 후:
-# uvx --from local-md-rag md-rag-mcp --vault /path/to/vault
+# 가장 빠른 방법 — 클론·설치 없이 uvx로 PyPI에서 MCP 서버 즉시 실행
+uvx --from local-md-rag md-rag-mcp --vault /path/to/vault
 
-# 또는 pip으로 CLI 도구 바로 설치
-pip install git+https://github.com/s2wgood-cpu/local-md-rag.git
+# 또는 pip으로 PyPI에서 CLI 도구 설치
+pip install local-md-rag
+# 선택형 float16 벡터 검색 NumPy 가속
+pip install "local-md-rag[numpy]"
 ```
+
+*(팁: 미배포 최신 `main` 브랜치를 사용하려면 `pip install git+https://github.com/s2wgood-cpu/local-md-rag.git`로 설치하세요.)*
 
 ### 방법 B: 저장소 클론 설치 (`pip install -e .`) 및 `./starter-vault` 체험
 
@@ -182,6 +185,10 @@ md-rag-mcp --vault /path/to/your-vault --read-only
 ### Claude Code
 
 ```bash
+# uvx 실행 (별도 설치 불필요)
+claude mcp add local-md-rag -- uvx --from local-md-rag md-rag-mcp --vault /path/to/your-vault
+
+# 또는 pip 설치 후 로컬 실행
 claude mcp add local-md-rag -- md-rag-mcp --vault /path/to/your-vault
 ```
 
@@ -191,8 +198,8 @@ claude mcp add local-md-rag -- md-rag-mcp --vault /path/to/your-vault
 {
   "mcpServers": {
     "local-md-rag": {
-      "command": "md-rag-mcp",
-      "args": ["--vault", "/path/to/your-vault"]
+      "command": "uvx",
+      "args": ["--from", "local-md-rag", "md-rag-mcp", "--vault", "/path/to/your-vault"]
     }
   }
 }
@@ -210,6 +217,8 @@ claude mcp add local-md-rag -- md-rag-mcp --vault /path/to/your-vault
   }
 }
 ```
+
+*(모든 MCP 클라이언트에서 `uvx` 방식(`["--from", "local-md-rag", "md-rag-mcp", ...]`)과 로컬 `md-rag-mcp` 방식을 모두 사용할 수 있습니다.)*
 
 ---
 
