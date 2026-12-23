@@ -7,8 +7,13 @@ on:
   workflow_dispatch:
 
 jobs:
+  ci:
+    name: CI gate
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Test and Build Distributions
+    needs: ci
     runs-on: ubuntu-latest
 
     steps:
@@ -42,7 +47,7 @@ jobs:
 
   pypi-publish:
     name: Publish to PyPI (OIDC)
-    needs: build
+    needs: [ci, build]
     if: github.event_name == 'workflow_dispatch' || vars.PYPI_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment:

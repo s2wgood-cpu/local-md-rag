@@ -153,7 +153,7 @@ class TestFileLocking(unittest.TestCase):
                         attempts += 1
                         if attempts == 1:
                             exc = OSError(errno.EINVAL, f"sharing/lock violation {_code}")
-                            setattr(exc, "winerror", _code)
+                            exc.winerror = _code
                             raise exc
 
                 fake_msvcrt = types.SimpleNamespace(

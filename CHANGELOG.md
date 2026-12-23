@@ -5,6 +5,29 @@ All notable changes to `local-md-rag` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- **Modular Architecture**:
+  - Split search and semantic internals into focused zero-dependency modules: `search_tokenizer.py`, `search_index.py`, `search_ranking.py`, and `chunking.py`.
+  - Split Observatory Web UI JavaScript into zero-bundler ES modules: `graph-math.js`, `graph-layout.js`, `graph-render.js`, and `app-api.js`.
+- **Non-Saturated Realistic Benchmark Suite (Part D)**:
+  - Added `benchmarks/external_corpus.py` generating 500 deterministic bilingual EN/KO technical/ops notes (+1 excluded `private-vault/` canary) and 100 challenging queries across `en_paraphrase`, `ko_cross_paraphrase`, `multi_topic_trap`, `archive_history`, and `negative_oob`.
+  - Extended `benchmarks/run_benchmark.py` with Part D evaluation, long-section chunk `raw` vs `capped(900)` comparison, `--embed-prompt-style`, `--embed-batch-size`, `--embed-timeout-ms`, `--part-d-notes`, and `--no-part-d`.
+  - Recorded live `embeddinggemma-2` Q8_0 Hybrid Float16 vs offline FTS5 results (`ko_cross_paraphrase` Recall@5 `28.0% → 92.0%`, overall Recall@5 `75.6% → 93.3%`, with honest latency and OOB trade-offs documented in `docs/BENCHMARKS.md`).
+- **CI Quality Gates**:
+  - Added `mypy src/local_md_rag`, `node --check src/local_md_rag/ui_assets/*.js`, and `coverage >= 70%` gate to `ci.yml`, plus updated wheel verification for all split ES modules.
+  - Gated `publish.yml` behind the full 3-OS CI workflow (`Ubuntu 3.9/3.11/3.13 + numpy`, `Windows 3.9/3.11/3.13`, `macOS 3.11/3.13`).
+
+### Changed
+- **Incremental Sync Performance**: Replaced `os.walk()` + per-file `stat()` traversal with iterative `os.scandir()` in `search_index.py`, cutting 5,000-note 1-file incremental sync from `152.90 ms` (`v0.2.0`) to `60.38 ms` (**2.53× faster**) and cold build from `1.688 s` to `1.492 s`.
+- **Documentation**: Refreshed `docs/BENCHMARKS.md`, `README.md`, and `README.ko.md` with `v0.3.0` benchmark tables, modular layout, security hardening, and accurate CI runner matrix.
+
+### Security
+- **SSRF Default-Deny for Vault Config**: `.md-rag.json` `embed_url` / `embed_urls` are now ignored by default unless `MD_RAG_TRUST_VAULT_CONFIG=1` (or `trust_vault_config=True`) is explicitly set.
+- **Metadata / Link-Local IP Filtering**: Blocked cloud-metadata, link-local, unspecified, and multicast targets (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, `::`, `metadata.google.internal`, `metadata.goog`, including IPv4-mapped IPv6) across embedding config and Web UI `/api/test-embed`.
+- **Web UI DoS Protection**: Added a bounded request concurrency semaphore (default `32` in-flight → HTTP `503`) and bounded-memory per-IP token bucket rate limiter (default `300/min`, burst `80`, max `1024` IPs → HTTP `429` with `Retry-After`).
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

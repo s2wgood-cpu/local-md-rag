@@ -6,8 +6,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `0.2.x` | Yes |
-| `< 0.2.0` | No (upgrade recommended) |
+| `0.3.x` | Yes |
+| `< 0.3.0` | No (upgrade recommended) |
 
 ## Threat Model & Built-in Defenses
 
@@ -21,6 +21,8 @@
 ### 2. Embedding Endpoint Trust Boundary
 - Hybrid vector search is optional and disabled unless explicitly configured.
 - An untrusted `embed_url` defined in a vault's `<vault>/.md-rag.json` **never** receives `MD_RAG_EMBED_API_KEY`; API keys are only sent to environment/CLI-configured endpoints.
+- **SSRF default-deny**: `embed_url` / `embed_urls` in a vault's `.md-rag.json` are **ignored by default**. Set `MD_RAG_TRUST_VAULT_CONFIG=1` (or pass `trust_vault_config=True`) only for vaults you fully trust.
+- **Metadata IP filtering**: Cloud-metadata, link-local, unspecified and multicast targets (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, `::`, `metadata.google.internal`, `metadata.goog`) are always rejected, even for env/CLI/trusted endpoints, and by `/api/test-embed`.
 - Embedding URLs are restricted to `http` and `https` schemes.
 - `_NoRedirectHandler` blocks HTTP `30x` redirects to prevent SSRF pivots and credential/header leakage to unintended hosts.
 - HTTP responses from embedding endpoints are capped at **16 MiB** to prevent memory exhaustion from oversized or hostile payloads.
@@ -30,6 +32,7 @@
 - **CSRF guard**: State-changing endpoints require the `X-MD-RAG-UI: 1` header and verify same-origin `Origin` headers.
 - **Read-only mode (`--read-only`)**: Blocks mutating and outbound actions including index sync, worklog demotion, and `/api/test-embed`.
 - **Optional token auth (`--token` / `MD_RAG_UI_TOKEN`)**: Protects UI API requests with header-based token authentication.
+- **DoS protection**: A bounded concurrency semaphore (default 32 in-flight requests) returns `503` when saturated, and a per-client-IP token bucket (default 300/min, burst 80, bounded to 1024 tracked IPs) returns `429` with `Retry-After`.
 - **Security headers**: Responses include strict Content Security Policy (CSP), `X-Content-Type-Options: nosniff`, and `X-Frame-Options: DENY`.
 
 > [!WARNING]

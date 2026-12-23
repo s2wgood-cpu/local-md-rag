@@ -624,17 +624,18 @@ class TestSemanticEngine(unittest.TestCase):
             # Omitted -> empty list (zero network calls by default)
             self.assertEqual(config.get_embed_urls(vault_dir=self.vault), [])
 
-            # Single embed_url in .md-rag.json
+            # Single embed_url in .md-rag.json is ignored by default (SSRF protection)
             cfg_path.write_text(
                 json.dumps({"embed_url": "http://127.0.0.1:11434/v1"}),
                 encoding="utf-8",
             )
+            self.assertEqual(config.get_embed_urls(vault_dir=self.vault), [])
             self.assertEqual(
-                config.get_embed_urls(vault_dir=self.vault),
+                config.get_embed_urls(vault_dir=self.vault, trust_vault_config=True),
                 ["http://127.0.0.1:11434/v1/embeddings"],
             )
 
-            # List embed_urls in .md-rag.json
+            # List embed_urls in .md-rag.json honored when explicitly trusted
             cfg_path.write_text(
                 json.dumps(
                     {
@@ -646,21 +647,23 @@ class TestSemanticEngine(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            self.assertEqual(config.get_embed_urls(vault_dir=self.vault), [])
             self.assertEqual(
-                config.get_embed_urls(vault_dir=self.vault),
+                config.get_embed_urls(vault_dir=self.vault, trust_vault_config=True),
                 [
                     "http://127.0.0.1:11434/v1/embeddings",
                     "http://127.0.0.1:18082/v1/embeddings",
                 ],
             )
 
-            # Comma-separated string embed_urls in .md-rag.json
+            # Comma-separated string embed_urls in .md-rag.json (untrusted by default, honored when trusted)
             cfg_path.write_text(
                 json.dumps({"embed_urls": "http://127.0.0.1:11434, http://127.0.0.1:18082/v1"}),
                 encoding="utf-8",
             )
+            self.assertEqual(config.get_embed_urls(vault_dir=self.vault), [])
             self.assertEqual(
-                config.get_embed_urls(vault_dir=self.vault),
+                config.get_embed_urls(vault_dir=self.vault, trust_vault_config=True),
                 [
                     "http://127.0.0.1:11434/v1/embeddings",
                     "http://127.0.0.1:18082/v1/embeddings",

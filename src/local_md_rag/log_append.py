@@ -10,7 +10,7 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Collection, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, List, Optional, Sequence, Tuple
 
 from . import config
 from .locking import file_lock
@@ -348,7 +348,7 @@ def inspect_state_block(
     *,
     headings: Optional[Tuple[str, ...]] = None,
     vault_dir: Optional[Path] = None,
-) -> Dict[str, object]:
+) -> Dict[str, Any]:
     """Return bullet count, UTF-8 byte size, and bloat warning flag for Active State."""
     eff_headings = headings if headings is not None else config.get_active_state_headings(vault_dir)
     section_re, _ = _build_active_state_patterns(tuple(eff_headings))
@@ -580,7 +580,7 @@ def rotate_archive_monthly(
     max_archive_entries: int = DEFAULT_MAX_ARCHIVE_ENTRIES,
     target_archive_bytes: int = DEFAULT_TARGET_ARCHIVE_BYTES,
     target_archive_entries: int = DEFAULT_TARGET_ARCHIVE_ENTRIES,
-) -> Dict[str, object]:
+) -> Dict[str, Any]:
     """Tier-2 rotation: split oversized ``_prev.md`` into monthly ``_YYYY-MM.md`` files."""
     if not arch.exists():
         return {
@@ -861,7 +861,7 @@ def append_entry(
     max_archive_entries: int = DEFAULT_MAX_ARCHIVE_ENTRIES,
     target_archive_bytes: int = DEFAULT_TARGET_ARCHIVE_BYTES,
     target_archive_entries: int = DEFAULT_TARGET_ARCHIVE_ENTRIES,
-) -> Dict[str, object]:
+) -> Dict[str, Any]:
     """Safely prepend a Newest-First worklog entry with cross-platform lock & 2-Tier Auto-Rotate."""
     body_clean = (body or "").strip()
     if not body_clean:
@@ -1038,21 +1038,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         mode_tag = "[DRY-RUN] " if args.dry_run else ""
         rotated_files = 0
-        for arch, master in targets:
+        for arch, opt_master in targets:
             res = rotate_archive_monthly(
                 arch,
-                master,
+                opt_master,
                 dry_run=args.dry_run,
                 max_archive_bytes=args.max_archive_bytes,
                 max_archive_entries=args.max_archive_entries,
             )
-            if int(res["rotated"]) > 0:
+            rotated_cnt = int(res["rotated"])
+            if rotated_cnt > 0:
                 rotated_files += 1
-                buckets = res["buckets"]
-                months_str = ", ".join(f"{k}({v})" for k, v in buckets.items())  # type: ignore[union-attr]
+                buckets_obj = res["buckets"]
+                months_str = ", ".join(f"{k}({v})" for k, v in buckets_obj.items()) if isinstance(buckets_obj, dict) else ""
+                before_kb = int(res["before_bytes"]) / 1024
+                after_kb = int(res["after_bytes"]) / 1024
                 print(
-                    f"{mode_tag}[ROTATE] {arch.name}: {res['rotated']} entries -> [{months_str}], "
-                    f"kept {res['kept']} ({int(res['before_bytes'])/1024:.1f}KB -> {int(res['after_bytes'])/1024:.1f}KB)"
+                    f"{mode_tag}[ROTATE] {arch.name}: {rotated_cnt} entries -> [{months_str}], "
+                    f"kept {res['kept']} ({before_kb:.1f}KB -> {after_kb:.1f}KB)"
                 )
         if rotated_files == 0:
             print(f"{mode_tag}[OK] No archives need Tier-2 monthly rotation ({len(targets)} checked).")

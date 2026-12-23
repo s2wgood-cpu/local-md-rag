@@ -322,5 +322,50 @@ class TestLocalePresets(unittest.TestCase):
             self.assertEqual(wl_ko["worklogs"][0]["active_state"], ["**Pool**: 16"])
 
 
+class TestEmbedSSRF(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.vault = Path(self._tmp.name)
+        (self.vault / ".md-rag.json").write_text(
+            json.dumps({"embed_url": "http://10.0.0.5:8080/v1/embeddings"}), encoding="utf-8"
+        )
+        self._env = mock.patch.dict(os.environ, {}, clear=False)
+        self._env.start()
+        for k in ("MD_RAG_EMBED_URL", "MD_RAG_EMBED_URLS", "MD_RAG_TRUST_VAULT_CONFIG"):
+            os.environ.pop(k, None)
+
+    def tearDown(self) -> None:
+        self._env.stop()
+        self._tmp.cleanup()
+
+    def test_vault_embed_url_ignored_by_default(self) -> None:
+        self.assertEqual(config.get_embed_urls(vault_dir=self.vault), [])
+
+    def test_vault_embed_url_trusted(self) -> None:
+        self.assertEqual(len(config.get_embed_urls(vault_dir=self.vault, trust_vault_config=True)), 1)
+        os.environ["MD_RAG_TRUST_VAULT_CONFIG"] = "1"
+        self.assertEqual(len(config.get_embed_urls(vault_dir=self.vault)), 1)
+        self.assertEqual(config.get_embed_urls(vault_dir=self.vault, trust_vault_config=False), [])
+
+    def test_metadata_hosts_blocked(self) -> None:
+        bad = [
+            "http://169.254.169.254/latest",
+            "http://[fe80::1]:8080/x",
+            "http://0.0.0.0:8080/x",
+            "http://metadata.google.internal/x",
+        ]
+        for u in bad:
+            self.assertTrue(config.is_disallowed_embed_url(u), u)
+        self.assertTrue(config.is_disallowed_embed_url(""))
+        self.assertFalse(config.is_disallowed_embed_url("http://127.0.0.1:8080/v1/embeddings"))
+        self.assertEqual(config.get_embed_urls(embed_urls=bad), [])
+        os.environ["MD_RAG_EMBED_URLS"] = ",".join(bad)
+        self.assertEqual(config.get_embed_urls(), [])
+        (self.vault / ".md-rag.json").write_text(
+            json.dumps({"embed_urls": bad}), encoding="utf-8"
+        )
+        self.assertEqual(config.get_embed_urls(vault_dir=self.vault, trust_vault_config=True), [])
+
+
 if __name__ == "__main__":
     unittest.main()

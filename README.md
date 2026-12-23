@@ -39,17 +39,21 @@ Built specifically for **50–5,000 personal & team Markdown notes** where runni
 
 ---
 
-## Verified Benchmarks (`v0.2.0`)
+## Verified Benchmarks (`v0.3.0`)
 
-Measured on `macOS arm64` (Python `3.9.6`, SQLite `3.51.0`, NumPy `1.26.4`) — full methodology and tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md):
+Measured on `macOS arm64` (Python `3.9.6`, SQLite `3.51.0`, stdlib-only run; optional live Hybrid Float16 measured via `embeddinggemma-2` Q8_0) — full methodology, non-saturated **Part D** tables, and honest trade-offs in [docs/BENCHMARKS.md](docs/BENCHMARKS.md):
 
-| Metric | Baseline / Setup | `local-md-rag` |
+| Metric | Baseline / Setup | `local-md-rag` (`v0.3.0`) |
 | :--- | :--- | :--- |
-| Korean inflected Recall@1 (`ko_inflected`) | `0.0%` (`unicode61 AND`) / `90.0%` (`unicode61 OR`) | **`100.0%`** (`MRR 1.0000`, overall `100.0%`) |
-| Context payload (`--chunks`, k=5 vs top-3 full files) | `290,129` chars (50 queries) | **`59,852` chars (`79.4%` reduction)** |
-| Cold index & FTS5 search (`5,000` notes / `15,000` chunks) | ~2KB bilingual notes | **`1.69s` build · `23.0ms` p50 / `35.6ms` p95** |
-| Exact 384d float16 vector scan (`15,000` chunks) | Optional OpenAI-compat embeddings | **`0.88ms` p50 NumPy · `126.5ms` p50 stdlib** |
-| Negative-trap suppression / Secret canary leaks | 10 neg. queries incl. `private-vault/` canary | **`100.0%` suppressed · `0` leaks** |
+| Part A — Korean inflected Recall@1 (`ko_inflected`) | `0.0%` (`unicode61 AND`) / `90.0%` (`unicode61 OR`) | **`100.0%`** (`MRR 1.0000`, `0` leaks) |
+| Part B — Context payload (`--chunks`, k=5 vs top-3 full) | `289,824` chars (50 queries) | **`64,006` chars (`77.9%` cut, `74.0%` hint hit)** |
+| Part C — `5,000`-note cold build / 1-file inc. sync | `v0.2.0`: `1.69s` / `152.9ms` | **`1.49s` / `60.4ms` (`2.53×` faster `os.scandir`)** |
+| Part C — `5,000`-note FTS5 search & Vec384 scan | `15,000` synthetic chunks | **`20.0ms` p50 / `24.2ms` p95 · `127.6ms` stdlib**\*\* |
+| Part D — 500-note realistic corpus (offline FTS5) | `unicode61 OR`: `56.7%` R@1 / `0.0%` KO→EN | **`61.1%` R@1 / `75.6%` R@5 (`MRR 0.6689`)** |
+| Part D — Live Hybrid Float16 (91-note subset, 100q) | FTS5 KO→EN: `12.0%` R@1 / `28.0%` R@5 | **`56.0%` R@1 / `92.0%` R@5 (`+64 pp` KO→EN)**\* |
+| Part D — Long-section chunk cap (`raw` vs `900` chars) | `484,318` chars full top-3 (80 pos q) | **`18.0%` raw → `44.5%` capped (`81.1%` hint hit)** |
+
+*\*Overall Hybrid Float16 on the 91-note subset rose `62.2% → 72.2%` R@1 and `75.6% → 93.3%` R@5 (`0` `private-vault/` leaks; `en_paraphrase` dipped slightly and forced `semantic=True` reduced OOB suppression — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). \*\*NumPy `1.26.4` reference from `v0.2.0`: `0.88ms` p50.*
 
 Reproduce locally:
 
@@ -151,7 +155,7 @@ md-rag-ui --vault /path/to/vault --token "$SECRET" --read-only
 - **Project Active State Cards & Safe Demote**: Monitor rolling worklog entry/size thresholds, review `## Active State` snapshots, and safely demote outdated entries to `_prev.md` archives.
 - **Vault Health Auditor**: Read-only structural checks for orphan notes, broken wikilinks, oversized logs, and worklog ordering warnings.
 - **1-Click MCP Config Generator**: Copy ready-to-use JSON snippets for Claude Desktop, Cursor, Windsurf, Claude Code, and Antigravity, and probe optional embedding endpoint latency.
-- **Security Hardening (`v0.2.0`) & Offline-First**: Pure Python stdlib HTTP server and vanilla HTML/CSS/JS with zero CDN calls, strict security headers (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`), optional `--token` / `MD_RAG_UI_TOKEN` authentication (`Authorization: Bearer` or `X-MD-RAG-Token`), `--read-only` mode (blocks `/api/sync`, `/api/worklogs/demote`, and `/api/test-embed`), automatic warning when binding a non-loopback `--host` without a token, and subpath-safe mounting (`/` or `/memory/`).
+- **Security Hardening (`v0.3.0`) & Offline-First**: Pure Python stdlib HTTP server and vanilla ES modules (`graph-math.js`, `graph-layout.js`, `graph-render.js`, `app-api.js`) with zero bundler/CDN calls, strict security headers (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`), SSRF default-deny for `.md-rag.json` embedding URLs (`MD_RAG_TRUST_VAULT_CONFIG=1` opt-in) plus metadata/link-local IP blocking, bounded concurrency semaphore (`32` in-flight → `503`), per-IP rate limiting (`300/min`, burst `80` → `429` with `Retry-After`), optional `--token` / `MD_RAG_UI_TOKEN` auth, `--read-only` mode (blocks `/api/sync`, `/api/worklogs/demote`, `/api/test-embed`), and subpath-safe mounting (`/` or `/memory/`).
 
 ---
 
@@ -276,6 +280,7 @@ md-rag-search "redis cache" --no-semantic --vault ./starter-vault
 | `MD_RAG_EMBED_MODEL` | `""` | Optional `"model"` payload field (omitted if empty) |
 | `MD_RAG_EMBED_PROMPT_STYLE` | `plain` | `plain`, `embeddinggemma`, or `e5` |
 | `MD_RAG_EMBED_TIMEOUT_MS` | `950` | Query embedding timeout budget in milliseconds |
+| `MD_RAG_TRUST_VAULT_CONFIG` | `""` *(deny)* | Set to `1` to opt into trusting `embed_url`/`embed_urls` inside `<vault>/.md-rag.json` (SSRF default-deny in `v0.3.0`) |
 | `MD_RAG_NO_SEMANTIC` | `""` | Set to `1` to disable all semantic HTTP calls |
 | `MD_RAG_NO_LOG` | `""` | Set to `1` to disable query telemetry in `query_log` |
 
@@ -298,6 +303,17 @@ Optionally place a `.md-rag.json` file at the root of your vault to pin defaults
 > **Locale preset (`v0.2.0`)**: The default preset is pure English. Set `MD_RAG_LOCALE_PRESET=ko` or `"locale_preset": "ko"` in `.md-rag.json` to opt into Korean Obsidian worklog conventions (also auto-detected when only `작업-로그/` exists).
 
 ---
+
+## Modular Architecture & CI Matrix (`v0.3.0`)
+
+- **Clean modular internals**: Split monolithic search and embedding code into focused stdlib modules (`search_tokenizer.py`, `search_index.py`, `search_ranking.py`, `chunking.py`), and split the Web Observatory UI into zero-bundler ES modules (`graph-math.js`, `graph-layout.js`, `graph-render.js`, `app-api.js`).
+- **Automated 3-OS CI & release gate** (`publish.yml` gated on `ci.yml`):
+
+| Runner OS | Python Versions | Extra Checks |
+| :--- | :--- | :--- |
+| `Ubuntu` (`ubuntu-24.04` / `ubuntu-latest`) | `3.9`, `3.11`, `3.13` (+ `3.13` w/ `numpy`) | `ruff`, `mypy`, `node --check`, `coverage >= 70%`, `build` + `twine` + wheel data |
+| `Windows` (`windows-latest`) | `3.9`, `3.11`, `3.13` | stdlib unit tests + CLI smoke (`search --stats`, `audit`) |
+| `macOS` (`macos-latest`) | `3.11`, `3.13` | stdlib unit tests + CLI smoke (`search --stats`, `audit`) |
 
 ## Running Tests
 

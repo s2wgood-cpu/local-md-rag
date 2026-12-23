@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import webbrowser
+from collections import OrderedDict
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,7 +39,11 @@ CONTENT_SECURITY_POLICY = (
     "frame-ancestors 'none'"
 )
 ALLOWED_ASSET_NAMES: frozenset[str] = frozenset(
-    {"app.css", "app.js", "graph.js", "index.html", "theme-init.js"}
+    {
+        "app.css", "app.js", "graph.js", "index.html", "theme-init.js",
+        "graph-math.js", "graph-layout.js", "graph-render.js", "app-api.js",
+        "favicon.svg", "favicon.ico",
+    }
 )
 ALLOWED_ASSET_EXTS: frozenset[str] = frozenset({".css", ".js", ".svg", ".ico"})
 
@@ -708,6 +713,13 @@ class VaultUIBackend:
                 "error": "Invalid embedding URL (only http/https allowed)",
             }
 
+        if config.is_disallowed_embed_url(normalized_url):
+            return {
+                "ok": False,
+                "url": target_raw,
+                "error": "Embedding URL targets a disallowed metadata/link-local address",
+            }
+
         eff_model = str(model or "").strip() or config.get_embed_model(vault_dir=self.vault_dir)
         trusted = config.get_trusted_embed_origins(
             self._explicit_embed_urls if self._explicit_embed_urls is not None else None
@@ -759,6 +771,42 @@ def _resolve_static_asset(ui_dir: Path, name: str) -> Optional[Path]:
     return candidate
 
 
+class _IpRateLimiter:
+    """Thread-safe per-IP token bucket with bounded memory."""
+
+    MAX_ENTRIES = 1024
+
+    def __init__(self, per_min: Optional[int] = 300, burst: Optional[int] = 80) -> None:
+        self.per_min = int(per_min or 0)
+        self.burst = int(burst or 0) or max(1, self.per_min)
+        self._lock = threading.Lock()
+        self._buckets: OrderedDict[str, Tuple[float, float]] = OrderedDict()
+
+    @property
+    def enabled(self) -> bool:
+        return self.per_min > 0
+
+    def check(self, ip: str) -> Tuple[bool, float]:
+        """Return (allowed, retry_after_seconds)."""
+        if not self.enabled:
+            return True, 0.0
+        rate = self.per_min / 60.0
+        now = time.monotonic()
+        with self._lock:
+            tokens, last = self._buckets.pop(ip, (float(self.burst), now))
+            tokens = min(float(self.burst), tokens + (now - last) * rate)
+            allowed = tokens >= 1.0
+            retry = 0.0
+            if allowed:
+                tokens -= 1.0
+            else:
+                retry = (1.0 - tokens) / rate
+            self._buckets[ip] = (tokens, now)
+            while len(self._buckets) > self.MAX_ENTRIES:
+                self._buckets.popitem(last=False)
+        return allowed, retry
+
+
 class _ObservatoryHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -770,14 +818,26 @@ class _ObservatoryHTTPServer(ThreadingHTTPServer):
         *,
         backend: VaultUIBackend,
         ui_dir: Path,
+        max_concurrent_requests: Optional[int] = 32,
+        rate_limit_per_min: Optional[int] = 300,
+        rate_limit_burst: Optional[int] = 80,
     ) -> None:
         self.backend = backend
         self.ui_dir = Path(ui_dir)
+        self.max_concurrent_requests = (
+            32 if max_concurrent_requests is None else int(max_concurrent_requests)
+        )
+        self._conc_sem: Optional[threading.BoundedSemaphore] = (
+            threading.BoundedSemaphore(self.max_concurrent_requests)
+            if self.max_concurrent_requests > 0
+            else None
+        )
+        self.rate_limiter = _IpRateLimiter(rate_limit_per_min, rate_limit_burst)
         super().__init__(server_address, handler_cls)
 
 
 class _ObservatoryRequestHandler(BaseHTTPRequestHandler):
-    server: _ObservatoryHTTPServer  # type: ignore[assignment]
+    server: _ObservatoryHTTPServer
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # Keep stdout/stderr clean during normal operation and test runs.
@@ -902,7 +962,38 @@ class _ObservatoryRequestHandler(BaseHTTPRequestHandler):
             return None
         return parsed
 
+    def _guarded(self, impl: Any) -> None:
+        ok, retry = self.server.rate_limiter.check(str(self.client_address[0]))
+        if not ok:
+            self.close_connection = True
+            self._send_json(
+                {"ok": False, "error": "Too many requests"},
+                status=HTTPStatus.TOO_MANY_REQUESTS,
+                extra_headers={"Retry-After": str(max(1, int(retry + 0.999))), "Connection": "close"},
+            )
+            return
+        sem = self.server._conc_sem
+        if sem is not None and not sem.acquire(blocking=False):
+            self.close_connection = True
+            self._send_json(
+                {"ok": False, "error": "Server busy"},
+                status=HTTPStatus.SERVICE_UNAVAILABLE,
+                extra_headers={"Retry-After": "1", "Connection": "close"},
+            )
+            return
+        try:
+            impl()
+        finally:
+            if sem is not None:
+                sem.release()
+
     def do_GET(self) -> None:  # noqa: N802
+        self._guarded(self._handle_get)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._guarded(self._handle_post)
+
+    def _handle_get(self) -> None:
         if not self._check_host_header():
             return
         parsed = urlsplit(self.path)
@@ -993,7 +1084,7 @@ class _ObservatoryRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json({"ok": False, "error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
-    def do_POST(self) -> None:  # noqa: N802
+    def _handle_post(self) -> None:
         if not self._check_host_header():
             return
 
@@ -1050,6 +1141,9 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     ui_dir: Optional[Path] = None,
+    max_concurrent_requests: Optional[int] = 32,
+    rate_limit_per_min: Optional[int] = 300,
+    rate_limit_burst: Optional[int] = 80,
 ) -> ThreadingHTTPServer:
     """Create a configured ThreadingHTTPServer for the local-md-rag Observatory UI."""
     resolved_ui = Path(ui_dir) if ui_dir is not None else UI_ASSETS_DIR
@@ -1058,6 +1152,9 @@ def create_server(
         _ObservatoryRequestHandler,
         backend=backend,
         ui_dir=resolved_ui,
+        max_concurrent_requests=max_concurrent_requests,
+        rate_limit_per_min=rate_limit_per_min,
+        rate_limit_burst=rate_limit_burst,
     )
 
 
@@ -1108,7 +1205,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     server = create_server(backend, host=args.host, port=args.port)
     actual_host, actual_port = server.server_address[:2]
-    display_host = f"[{actual_host}]" if ":" in str(actual_host) else str(actual_host)
+    display_host = f"[{actual_host!s}]" if ":" in str(actual_host) else str(actual_host)
     if display_host == "0.0.0.0":
         display_host = "127.0.0.1"
     url = f"http://{display_host}:{actual_port}"

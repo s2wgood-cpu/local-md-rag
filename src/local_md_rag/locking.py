@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 import errno
+import importlib
 import json
 import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
+_fcntl: Any = None
 try:
-    import fcntl as _fcntl  # type: ignore[import-not-found]
+    _fcntl = importlib.import_module("fcntl")
 except ImportError:
-    _fcntl = None  # type: ignore[assignment]
+    pass
 
+_msvcrt: Any = None
 try:
-    import msvcrt as _msvcrt  # type: ignore[import-not-found]
+    _msvcrt = importlib.import_module("msvcrt")
 except ImportError:
-    _msvcrt = None  # type: ignore[assignment]
+    pass
 
 
 _WINDOWS_LOCK_CONTENTION_ERRNOS = (errno.EACCES, errno.EDEADLK, errno.EAGAIN)
@@ -46,7 +49,8 @@ def _is_pid_alive(pid: int) -> bool:
             still_active = 259
             error_access_denied = 5
 
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            ctypes_mod: Any = ctypes
+            kernel32 = ctypes_mod.WinDLL("kernel32", use_last_error=True)
             kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
             kernel32.OpenProcess.restype = wintypes.HANDLE
             kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
@@ -56,12 +60,12 @@ def _is_pid_alive(pid: int) -> bool:
 
             handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
             if not handle:
-                err = ctypes.get_last_error()
+                err = ctypes_mod.get_last_error()
                 if err == error_access_denied:
                     return True
                 handle = kernel32.OpenProcess(process_query_information, False, int(pid))
                 if not handle:
-                    return ctypes.get_last_error() == error_access_denied
+                    return bool(ctypes_mod.get_last_error() == error_access_denied)
             try:
                 exit_code = wintypes.DWORD()
                 ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
@@ -209,7 +213,7 @@ def file_lock(
             payload = json.dumps({"pid": os.getpid(), "ts": time.time()}).encode("utf-8")
             os.write(fd, payload)
             break
-        except FileExistsError:
+        except FileExistsError as exc:
             if _is_stale_lockfile(path, stale_seconds):
                 try:
                     path.unlink()
@@ -218,7 +222,7 @@ def file_lock(
                     pass
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(f"Timed out waiting for lock: {path}")
+                raise TimeoutError(f"Timed out waiting for lock: {path}") from exc
             time.sleep(min(0.02, remaining))
     try:
         yield

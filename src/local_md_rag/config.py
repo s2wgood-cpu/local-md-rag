@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -367,11 +368,40 @@ def should_send_embed_api_key(
     return origin in allowed
 
 
+_BLOCKED_EMBED_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
+
+
+def is_disallowed_embed_url(url: str) -> bool:
+    """True for empty/invalid URLs and cloud-metadata / link-local / unspecified / multicast hosts."""
+    ep = normalize_embed_endpoint(url)
+    if not ep:
+        return True
+    host = (urlsplit(ep).hostname or "").strip().strip(".").lower()
+    if not host:
+        return True
+    if host in _BLOCKED_EMBED_HOSTS:
+        return True
+    try:
+        addr = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_link_local or addr.is_unspecified or addr.is_multicast)
+
+
+def is_vault_config_trusted(trust_vault_config: Optional[bool] = None) -> bool:
+    if trust_vault_config is not None:
+        return bool(trust_vault_config)
+    return os.environ.get("MD_RAG_TRUST_VAULT_CONFIG", "").strip().lower() in {"1", "true", "yes"}
+
+
 def get_embed_urls(
     embed_urls: Optional[Sequence[str]] = None,
     preferred_url: str = "",
     *,
     vault_dir: Optional[Union[str, Path]] = None,
+    trust_vault_config: Optional[bool] = None,
 ) -> List[str]:
     """Return ordered, deduplicated list of normalized embedding endpoint URLs."""
     raw_items: List[str] = []
@@ -384,7 +414,7 @@ def get_embed_urls(
             raw_items.extend(part.strip() for part in env_multi.split(",") if part.strip())
         elif env_single:
             raw_items.append(env_single)
-        else:
+        elif is_vault_config_trusted(trust_vault_config):
             vault_cfg = load_vault_config(vault_dir)
             cfg_multi = vault_cfg.get("embed_urls")
             cfg_single = vault_cfg.get("embed_url")
@@ -399,7 +429,7 @@ def get_embed_urls(
     seen: Set[str] = set()
     for item in raw_items:
         ep = normalize_embed_endpoint(item)
-        if ep and ep not in seen:
+        if ep and ep not in seen and not is_disallowed_embed_url(ep):
             seen.add(ep)
             normalized.append(ep)
 

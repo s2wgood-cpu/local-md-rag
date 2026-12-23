@@ -749,6 +749,137 @@ class TestWebUI(unittest.TestCase):
             real_server.server_close()
             t.join(timeout=2.0)
 
+    def test_allowed_asset_names_include_modules(self) -> None:
+        for name in ("graph-math.js", "graph-layout.js", "graph-render.js", "app-api.js"):
+            self.assertIn(name, web_ui.ALLOWED_ASSET_NAMES)
+
+    def test_embed_endpoint_rejects_metadata(self) -> None:
+        res = self.backend.test_embed_endpoint("http://169.254.169.254/latest/meta-data")
+        self.assertFalse(res["ok"])
+
+    def _spawn(self, **kw: Any) -> Tuple[Any, threading.Thread]:
+        srv = web_ui.create_server(
+            self.backend, host="127.0.0.1", port=0, ui_dir=self.ui_dir, **kw
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, t
+
+    def test_rate_limit_429(self) -> None:
+        srv, t = self._spawn(rate_limit_per_min=60, rate_limit_burst=3)
+        try:
+            port = srv.server_address[1]
+            codes = []
+            hdrs: Dict[str, str] = {}
+            for _ in range(5):
+                st, hdrs, _ = self._request("GET", "/api/health", port=port)
+                codes.append(st)
+            self.assertIn(429, codes)
+            self.assertNotEqual(codes[0], 429)
+            st, hdrs, _ = self._request("GET", "/api/health", port=port)
+            self.assertEqual(st, 429)
+            self.assertIn("retry-after", hdrs)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_concurrency_503(self) -> None:
+        srv, t = self._spawn(max_concurrent_requests=1)
+        try:
+            port = srv.server_address[1]
+            self.assertTrue(srv._conc_sem.acquire(blocking=False))
+            st, _, body = self._request("GET", "/api/health", port=port)
+            self.assertEqual(st, 503)
+            self.assertFalse(json.loads(body)["ok"])
+            srv._conc_sem.release()
+            st, _, _ = self._request("GET", "/", port=port)
+            self.assertEqual(st, 200)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_frontend_es_modules_browser_vm_no_global_reference_error(self) -> None:
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        ui_dir = Path(web_ui.UI_ASSETS_DIR).resolve()
+        # Simulate browser ES module environment WITHOUT Node's `global` variable
+        script = r"""
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const uiDir = process.argv[1];
+function makeCtx() {
+  const ctx2d = new Proxy({
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    font: "",
+    globalAlpha: 1,
+    textAlign: "",
+    textBaseline: "",
+    measureText: () => ({ width: 20 }),
+    createRadialGradient: () => ({ addColorStop(){} }),
+  }, { get(t, k) { return k in t ? t[k] : () => {}; } });
+  return { clientWidth: 800, clientHeight: 600, width: 800, height: 600, getContext: () => ctx2d, addEventListener(){}, removeEventListener(){}, style: {}, dataset: {}, parentElement: { clientWidth: 800, clientHeight: 600 } };
+}
+const win = {
+  devicePixelRatio: 1,
+  innerWidth: 800,
+  innerHeight: 600,
+  performance: { now: () => 42 },
+  matchMedia: () => ({ matches: false }),
+  addEventListener(){},
+  removeEventListener(){},
+  ResizeObserver: class { observe(){} disconnect(){} },
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame(){},
+};
+const ctx = vm.createContext({
+  window: win,
+  globalThis: win,
+  document: { getElementById: () => null, createElement: () => makeCtx() },
+  performance: win.performance,
+  Math, Number, String, Array, Object, Set, Map, Date, JSON, Error, RegExp, console,
+  setTimeout, clearTimeout, requestAnimationFrame: win.requestAnimationFrame, cancelAnimationFrame: win.cancelAnimationFrame,
+});
+ctx.globalThis = ctx;
+const cache = new Map();
+async function load(modPath) {
+  if (cache.has(modPath)) return cache.get(modPath);
+  const code = fs.readFileSync(modPath, "utf8");
+  const mod = new vm.SourceTextModule(code, { context: ctx, identifier: modPath });
+  cache.set(modPath, mod);
+  await mod.link(async (spec, ref) => load(path.resolve(path.dirname(ref.identifier), spec)));
+  await mod.evaluate();
+  return mod;
+}
+await load(path.join(uiDir, "graph.js"));
+const GraphCls = ctx.window.ObservatoryGraph;
+if (typeof GraphCls !== "function" || ctx.window.VaultGraph !== GraphCls) {
+  throw new Error("Missing ObservatoryGraph/VaultGraph export");
+}
+const g = new GraphCls(makeCtx(), {});
+g.loadData({ nodes: [{ id: "a", label: "A", tier: "active_core", category: "docs", degree: 1, x: 1, y: 2, z: 0 }], edges: [], categories: ["docs"] });
+g.setProjection("2d");
+g.resetCamera();
+g.fitView(true);
+g.destroy();
+"""
+        proc = subprocess.run(
+            [node, "--experimental-vm-modules", "--input-type=module", "-e", script, str(ui_dir)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"Browser VM failed: {proc.stderr}\n{proc.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

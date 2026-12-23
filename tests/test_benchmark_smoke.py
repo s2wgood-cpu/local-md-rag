@@ -14,6 +14,7 @@ SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from benchmarks import external_corpus as ec  # noqa: E402
 from benchmarks import run_benchmark as rb  # noqa: E402
 
 
@@ -24,7 +25,8 @@ class TestBenchmarkSuiteSmoke(unittest.TestCase):
         cls.report = rb.run_full_benchmark(
             corpus_path=rb.DEFAULT_CORPUS_PATH,
             scales=[50],
-            repro_cmd="PYTHONPATH=src python3 benchmarks/run_benchmark.py --scales 50",
+            fast=True,
+            repro_cmd="PYTHONPATH=src python3 benchmarks/run_benchmark.py --scales 50 --fast",
         )
 
     def test_corpus_structure_and_zero_pii(self) -> None:
@@ -91,8 +93,57 @@ class TestBenchmarkSuiteSmoke(unittest.TestCase):
         summary = rb.format_summary_text(self.report)
         md = rb.format_markdown_report(self.report)
         self.assertIn("Part A", summary)
+        self.assertIn("Part D", summary)
         self.assertIn("# local-md-rag Quantitative Benchmark Report", md)
+        self.assertIn("## Part D", md)
         self.assertIn("Reproduction Command", md)
+
+    def test_external_corpus_zero_pii_and_part_d(self) -> None:
+        ext = ec.build_realistic_corpus(150)
+        self.assertEqual(len(ext["notes"]), 150)
+        self.assertEqual(len(ext["queries"]), 100)
+        self.assertTrue(ext["canary_note"]["rel_path"].startswith("private-vault/"))
+
+        groups = {}
+        for q in ext["queries"]:
+            groups[q["group"]] = groups.get(q["group"], 0) + 1
+        self.assertEqual(
+            groups,
+            {
+                "en_paraphrase": 25,
+                "ko_cross_paraphrase": 25,
+                "multi_topic_trap": 25,
+                "archive_history": 15,
+                "negative_oob": 10,
+            },
+        )
+
+        # Verify zero PII across generated notes, queries, and module source
+        combined_parts = [Path(ec.__file__).read_text(encoding="utf-8")]
+        combined_parts.extend(n["content"] for n in ext["notes"])
+        combined_parts.extend(q["query"] for q in ext["queries"])
+        combined = "\n".join(combined_parts)
+        self.assertIsNone(re.search(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", combined))
+        self.assertIsNone(re.search(r"\b01[016789]-\d{3,4}-\d{4}\b", combined))
+        self.assertIsNone(re.search(r"\b192\.168\.\d+\.\d+\b", combined))
+        self.assertNotIn("/Users/", combined)
+        self.assertNotIn("C:\\Users\\", combined)
+        self.assertNotIn("개인정보", combined)
+
+        part_d = self.report["part_d_realistic_nonsaturated"]
+        self.assertEqual(part_d["corpus"]["total_searchable_notes"], 150)
+        rag = part_d["systems"]["local_md_rag_fts5"]
+        self.assertEqual(rag["overall"]["secret_leak_count"], 0)
+        self.assertEqual(rag["secret_vault_count_in_db"], 0)
+        canary_fps = [fp for fp in rag["negative_false_positives"] if fp.get("is_canary")]
+        self.assertEqual(canary_fps, [])
+        # Non-saturation check: lexical FTS5 alone must NOT saturate ko_cross_paraphrase at 100%
+        self.assertLess(rag["by_group"]["ko_cross_paraphrase"]["recall_at_1"], 100.0)
+        self.assertLess(rag["overall"]["recall_at_1"], 100.0)
+        # Long sections (>900 chars) should make raw vs capped(900) diverge meaningfully
+        cs = part_d["chunk_savings"]
+        self.assertGreater(cs["chunks_raw_total_chars"], cs["chunks_capped_total_chars"])
+        self.assertGreater(cs["capped_reduction_overall_pct"], cs["raw_reduction_overall_pct"])
 
 
 if __name__ == "__main__":

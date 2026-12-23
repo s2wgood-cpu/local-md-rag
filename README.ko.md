@@ -46,17 +46,21 @@ Docker·Qdrant·Chroma가 과한 **`50–5,000`개 개인·팀 마크다운 노�
 
 ---
 
-## 검증된 벤치마크 (`v0.2.0`)
+## 검증된 벤치마크 (`v0.3.0`)
 
-`macOS arm64` (Python `3.9.6`, SQLite `3.51.0`, NumPy `1.26.4`) 실측 결과 — 전체 표와 방법론은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 참고:
+`macOS arm64` (Python `3.9.6`, SQLite `3.51.0`, stdlib 전용 실행; 선택형 라이브 Hybrid Float16은 `embeddinggemma-2` Q8_0 실측) — 전체 표, 비포화 **Part D** 결과 및 정직한 트레이드오프는 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 참고:
 
-| 지표 | 베이스라인 / 환경 | `local-md-rag` |
+| 지표 | 베이스라인 / 환경 | `local-md-rag` (`v0.3.0`) |
 | :--- | :--- | :--- |
-| 한국어 조사 결합 Recall@1 (`ko_inflected`) | `0.0%` (`unicode61 AND`) / `90.0%` (`unicode61 OR`) | **`100.0%`** (`MRR 1.0000`, 전체 `100.0%`) |
-| 컨텍스트 페이로드 (`--chunks`, k=5 vs 상위 3개 전문) | `290,129`자 (50개 쿼리) | **`59,852`자 (`79.4%` 절감)** |
-| 콜드 색인 및 FTS5 검색 (`5,000`개 노트 / `15,000`청크) | ~2KB 한/영 노트 | **`1.69s` 빌드 · `23.0ms` p50 / `35.6ms` p95** |
-| 384d float16 정밀 벡터 스캔 (`15,000`청크) | 선택형 OpenAI 호환 임베딩 | **`0.88ms` p50 NumPy · `126.5ms` p50 stdlib** |
-| 오탐 차단률 / 비공개 카나리 누수 | `private-vault/` 포함 부정 쿼리 10건 | **`100.0%` 차단 · `0`건 누수** |
+| Part A — 한국어 조사 결합 Recall@1 (`ko_inflected`) | `0.0%` (`unicode61 AND`) / `90.0%` (`unicode61 OR`) | **`100.0%`** (`MRR 1.0000`, 누수 `0`건) |
+| Part B — 컨텍스트 페이로드 (`--chunks`, k=5 vs 상위 3개 전문) | `289,824`자 (50개 쿼리) | **`64,006`자 (`77.9%` 절감, 섹션 힌트 `74.0%`)** |
+| Part C — `5,000`개 노트 콜드 빌드 / 1파일 증분 동기화 | `v0.2.0`: `1.69s` / `152.9ms` | **`1.49s` / `60.4ms` (`os.scandir` `2.53×` 가속)** |
+| Part C — `5,000`개 노트 FTS5 검색 & Vec384 스캔 | `15,000` 합성 청크 | **`20.0ms` p50 / `24.2ms` p95 · `127.6ms` stdlib**\*\* |
+| Part D — 500개 현실 코퍼스 (오프라인 FTS5) | `unicode61 OR`: `56.7%` R@1 / KO→EN `0.0%` | **`61.1%` R@1 / `75.6%` R@5 (`MRR 0.6689`)** |
+| Part D — 라이브 Hybrid Float16 (91노트 서브셋, 100쿼리) | FTS5 KO→EN: `12.0%` R@1 / `28.0%` R@5 | **`56.0%` R@1 / `92.0%` R@5 (`+64 pp` 구출)**\* |
+| Part D — 장문 섹션 청크 캡 (`raw` vs `900`자) | 상위 3개 전문 `484,318`자 (80쿼리) | **`18.0%` raw → `44.5%` capped (`81.1%` 힌트)** |
+
+*\*91노트 서브셋 전체 Hybrid Float16은 R@1 `62.2% → 72.2%`, R@5 `75.6% → 93.3%` 향상(`private-vault/` 누수 `0`건; `en_paraphrase` 소폭 하락 및 강제 `semantic=True` 시 OOB 차단률 저하는 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)에 투명하게 기록). \*\*NumPy `1.26.4` 참고치(`v0.2.0`): `0.88ms` p50.*
 
 직접 재현하기:
 
@@ -158,7 +162,7 @@ md-rag-ui --vault /path/to/vault --token "$SECRET" --read-only
 - **프로젝트 Active State 카드 & 안전 아카이브 이동(Demote)**: 작업로그 건수·용량 임계치 게이지와 `## Active State` 요약을 확인하고 오래된 항목을 안전하게 `_prev.md`로 이동합니다.
 - **볼트 위생 감사(Vault Health Auditor)**: 고아 노트, 깨진 위키링크, 비대화 파일, 순서 경고를 읽기 전용으로 점검합니다.
 - **원클릭 MCP 설정 생성기**: Claude Desktop, Cursor, Windsurf, Claude Code, Antigravity용 설정 JSON을 복사하고 선택형 임베딩 서버 지연 시간을 테스트합니다.
-- **보안 강화 (`v0.2.0`) & 오프라인 우선**: 순수 Python 표준 라이브러리 HTTP 서버와 바닐라 HTML/CSS/JS로 CDN 호출이 없으며, 엄격한 보안 헤더(`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`), 선택형 `--token` / `MD_RAG_UI_TOKEN` 인증(`Authorization: Bearer` 또는 `X-MD-RAG-Token`), `--read-only` 모드(`/api/sync`·`/api/worklogs/demote`·`/api/test-embed` 차단), 토큰 없는 비-루프백 `--host` 바인딩 경고, 서브패스 마운트(`/` 및 `/memory/` 등)를 지원합니다.
+- **보안 강화 (`v0.3.0`) & 오프라인 우선**: 순수 Python 표준 라이브러리 HTTP 서버와 제로 번들러 바닐라 ES 모듈(`graph-math.js`, `graph-layout.js`, `graph-render.js`, `app-api.js`)로 CDN 호출이 없으며, 엄격한 보안 헤더(`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`), `.md-rag.json` 임베딩 URL SSRF 기본 차단(`MD_RAG_TRUST_VAULT_CONFIG=1` 옵트인) 및 메타데이터·링크로컬 IP 필터, 동시 요청 제한 세마포어(기본 `32` → `503`), IP별 토큰 버킷 레이트 리밋(`300/min`, burst `80` → `429` + `Retry-After`), 선택형 `--token` / `MD_RAG_UI_TOKEN` 인증, `--read-only` 모드(`/api/sync`·`/api/worklogs/demote`·`/api/test-embed` 차단), 서브패스 마운트(`/` 및 `/memory/` 등)를 지원합니다.
 
 ---
 
@@ -281,6 +285,7 @@ md-rag-search "redis cache" --no-semantic --vault ./starter-vault
 | `MD_RAG_EMBED_MODEL` | `""` | 선택형 JSON `"model"` 필드 |
 | `MD_RAG_EMBED_PROMPT_STYLE` | `plain` | `plain`, `embeddinggemma`, `e5` |
 | `MD_RAG_EMBED_TIMEOUT_MS` | `950` | 쿼리 임베딩 타임아웃(ms) |
+| `MD_RAG_TRUST_VAULT_CONFIG` | `""` *(차단)* | `1` 설정 시 `<vault>/.md-rag.json`의 `embed_url`/`embed_urls` 신뢰 허용 (`v0.3.0` SSRF 기본 차단) |
 | `MD_RAG_NO_SEMANTIC` | `""` | `1` 설정 시 모든 시맨틱 HTTP 호출 비활성화 |
 | `MD_RAG_NO_LOG` | `""` | `1` 설정 시 `query_log` 기록 비활성화 |
 
@@ -303,6 +308,17 @@ md-rag-search "redis cache" --no-semantic --vault ./starter-vault
 > **로케일 프리셋 (`v0.2.0`)**: 기본 프리셋(`default`)은 순수 영문 규칙입니다. 한국어 Obsidian 작업로그 규칙이 필요하면 `MD_RAG_LOCALE_PRESET=ko` 또는 `.md-rag.json`의 `"locale_preset": "ko"`를 지정하세요(`작업-로그/` 폴더만 있는 경우 자동 감지됩니다).
 
 ---
+
+## 모듈형 아키텍처 & CI 매트릭스 (`v0.3.0`)
+
+- **모듈 분리**: 검색·임베딩 핵심 로직을 `search_tokenizer.py`, `search_index.py`, `search_ranking.py`, `chunking.py`로 분리하고, 웹 관측소 프론트엔드를 번들러 없는 ES 모듈(`graph-math.js`, `graph-layout.js`, `graph-render.js`, `app-api.js`)로 구조화했습니다.
+- **3-OS CI 매트릭스 & 배포 게이트** (`publish.yml`이 `ci.yml` 통과 후 실행):
+
+| OS | Python 버전 | 추가 검증 |
+| :--- | :--- | :--- |
+| `Ubuntu` (`ubuntu-24.04` / `ubuntu-latest`) | `3.9`, `3.11`, `3.13` (+ `3.13` w/ `numpy`) | `ruff`, `mypy`, `node --check`, `coverage >= 70%`, `build` + `twine` + wheel 패키지 검증 |
+| `Windows` (`windows-latest`) | `3.9`, `3.11`, `3.13` | stdlib 단위 테스트 + CLI 스모크 (`search --stats`, `audit`) |
+| `macOS` (`macos-latest`) | `3.11`, `3.13` | stdlib 단위 테스트 + CLI 스모크 (`search --stats`, `audit`) |
 
 ## 테스트 실행
 

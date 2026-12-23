@@ -40,6 +40,8 @@ except ImportError:
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT_DIR / "src"
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
@@ -252,8 +254,11 @@ def _evaluate_system(
     search_fn: Any,
     canary_path: str,
     canary_token: str,
+    *,
+    positive_groups: Sequence[str] = ("ko_inflected", "en_tech", "identifier"),
+    negative_group: str = "negative",
 ) -> Dict[str, Any]:
-    groups = ("ko_inflected", "en_tech", "identifier", "negative")
+    groups = tuple(positive_groups) + (negative_group,)
     per_group_records: Dict[str, List[Dict[str, Any]]] = {g: [] for g in groups}
     all_positive: List[Dict[str, Any]] = []
     all_negative: List[Dict[str, Any]] = []
@@ -330,9 +335,9 @@ def _evaluate_system(
 
     all_lats = [it["latency_ms"] for it in all_positive] + [it["latency_ms"] for it in all_negative]
     by_group: Dict[str, Any] = {}
-    for grp in ("ko_inflected", "en_tech", "identifier"):
+    for grp in positive_groups:
         by_group[grp] = _agg_positive(per_group_records.get(grp, []))
-    by_group["negative"] = _agg_negative(all_negative)
+    by_group[negative_group] = _agg_negative(all_negative)
 
     return {
         "overall": {
@@ -349,12 +354,19 @@ def _evaluate_system(
     }
 
 
-def run_retrieval_benchmark(
+def _run_corpus_eval(
     corpus: Dict[str, Any],
     *,
+    positive_groups: Sequence[str],
+    negative_group: str,
     embed_url: Optional[str] = None,
+    embed_batch_size: int = 16,
+    embed_timeout_ms: int = 2500,
+    embed_prompt_style: Optional[str] = None,
+    warmup_query: str = "sqlite wal",
+    label: str = "Part A",
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Run Part A (Retrieval Quality) and Part B (Chunk Token Savings) on an isolated temp vault."""
+    """Evaluate baseline FTS5 (AND/OR), local-md-rag FTS5, optional Hybrid F16, and chunk savings."""
     with tempfile.TemporaryDirectory(prefix="md_rag_bench_eval_") as tmp:
         tmp_path = Path(tmp)
         vault_dir = tmp_path / "vault"
@@ -368,12 +380,14 @@ def run_retrieval_benchmark(
         try:
             baseline_build = baseline.build()
             # Warmup query
-            baseline.search("sqlite wal", limit=5)
+            baseline.search(warmup_query, limit=5)
             baseline_and_metrics = _evaluate_system(
                 queries,
                 lambda q: baseline.search(q, limit=5, allow_or_fallback=False),
                 corpus_info["canary_path"],
                 corpus_info["canary_token"],
+                positive_groups=positive_groups,
+                negative_group=negative_group,
             )
             baseline_and_metrics["index_build_ms"] = baseline_build["elapsed_ms"]
             baseline_and_metrics["indexed_notes"] = baseline_build["total"]
@@ -383,6 +397,8 @@ def run_retrieval_benchmark(
                 lambda q: baseline.search(q, limit=5, allow_or_fallback=True),
                 corpus_info["canary_path"],
                 corpus_info["canary_token"],
+                positive_groups=positive_groups,
+                negative_group=negative_group,
             )
             baseline_metrics["index_build_ms"] = baseline_build["elapsed_ms"]
             baseline_metrics["indexed_notes"] = baseline_build["total"]
@@ -394,7 +410,7 @@ def run_retrieval_benchmark(
         rag_build = rag_search.sync_index(vault_dir, rag_db, force=True, auto_sync_ttl=0.0)
         # Warmup query
         rag_search.search_vault(
-            "sqlite wal",
+            warmup_query,
             vault_dir=vault_dir,
             db_path=rag_db,
             limit=5,
@@ -418,6 +434,8 @@ def run_retrieval_benchmark(
             ],
             corpus_info["canary_path"],
             corpus_info["canary_token"],
+            positive_groups=positive_groups,
+            negative_group=negative_group,
         )
         rag_metrics["index_build_ms"] = rag_build["elapsed_ms"]
         rag_metrics["indexed_notes"] = rag_build["total"]
@@ -432,52 +450,133 @@ def run_retrieval_benchmark(
 
         # 3. Optional live Hybrid Float16 comparison when --embed-url is provided
         if embed_url:
-            emb_res = rag_semantic.sync_embeddings(
-                vault_dir,
-                rag_db,
-                force=True,
-                embed_urls=[embed_url],
-            )
-            if emb_res.get("ok"):
-                hybrid_metrics = _evaluate_system(
-                    queries,
-                    lambda q: [
-                        r["rel_path"]
-                        for r in rag_search.search_vault(
-                            q,
-                            vault_dir=vault_dir,
-                            db_path=rag_db,
-                            limit=5,
-                            semantic=True,
-                            log_query=False,
-                            auto_sync_ttl=60.0,
-                            embed_urls=[embed_url],
-                        )["results"]
-                    ],
-                    corpus_info["canary_path"],
-                    corpus_info["canary_token"],
+            prev_style = os.environ.get("MD_RAG_EMBED_PROMPT_STYLE")
+            if embed_prompt_style:
+                os.environ["MD_RAG_EMBED_PROMPT_STYLE"] = embed_prompt_style
+            try:
+                print(
+                    f"[{label}] Syncing embeddings via {embed_url} (batch_size={embed_batch_size})...",
+                    file=sys.stderr,
+                    flush=True,
                 )
-                hybrid_metrics["embed_sync_ms"] = emb_res.get("elapsed_ms", 0.0)
-                hybrid_metrics["chunks_total"] = emb_res.get("chunks_total", 0)
-                hybrid_metrics["embed_model"] = emb_res.get("semantic_model", "")
-                systems["local_md_rag_hybrid_f16"] = hybrid_metrics
-            else:
-                systems["local_md_rag_hybrid_f16"] = {
-                    "skipped": True,
-                    "error": emb_res.get("error", "embed_sync_failed"),
-                }
+                emb_res = rag_semantic.sync_embeddings(
+                    vault_dir,
+                    rag_db,
+                    force=True,
+                    batch_size=embed_batch_size,
+                    timeout_s=60.0,
+                    embed_urls=[embed_url],
+                    prompt_style=embed_prompt_style or None,
+                )
+                if emb_res.get("ok"):
+                    print(
+                        f"[{label}] Embedded {emb_res.get('chunks_total', 0)} chunks in "
+                        f"{emb_res.get('elapsed_ms', 0.0):.0f}ms; running {len(queries)} hybrid queries...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    hybrid_metrics = _evaluate_system(
+                        queries,
+                        lambda q: [
+                            r["rel_path"]
+                            for r in rag_search.search_vault(
+                                q,
+                                vault_dir=vault_dir,
+                                db_path=rag_db,
+                                limit=5,
+                                semantic=True,
+                                log_query=False,
+                                auto_sync_ttl=60.0,
+                                embed_urls=[embed_url],
+                                embed_timeout_ms=embed_timeout_ms,
+                            )["results"]
+                        ],
+                        corpus_info["canary_path"],
+                        corpus_info["canary_token"],
+                        positive_groups=positive_groups,
+                        negative_group=negative_group,
+                    )
+                    hybrid_metrics["embed_sync_ms"] = emb_res.get("elapsed_ms", 0.0)
+                    hybrid_metrics["chunks_total"] = emb_res.get("chunks_total", 0)
+                    hybrid_metrics["embed_model"] = emb_res.get("semantic_model", "")
+                    hybrid_metrics["embed_dim"] = emb_res.get("semantic_dim", 0)
+                    hybrid_metrics["secret_vault_count_in_db"] = rag_stats["secret_vault_count"]
+                    systems["local_md_rag_hybrid_f16"] = hybrid_metrics
+                else:
+                    systems["local_md_rag_hybrid_f16"] = {
+                        "skipped": True,
+                        "error": emb_res.get("error", "embed_sync_failed"),
+                    }
+            finally:
+                if embed_prompt_style:
+                    if prev_style is None:
+                        os.environ.pop("MD_RAG_EMBED_PROMPT_STYLE", None)
+                    else:
+                        os.environ["MD_RAG_EMBED_PROMPT_STYLE"] = prev_style
 
-        # Part B — Chunk Retrieval Token Savings across the 50 positive queries
+        # Chunk Retrieval Token Savings across positive queries
         chunk_savings = _measure_chunk_savings(vault_dir, rag_db, queries)
 
-        part_a = {
+        eval_summary = {
             "corpus": corpus_info,
             "total_queries": len(queries),
             "positive_queries": sum(1 for q in queries if q.get("expected_paths")),
             "negative_queries": sum(1 for q in queries if not q.get("expected_paths")),
+            "positive_groups": list(positive_groups),
+            "negative_group": negative_group,
             "systems": systems,
         }
-        return part_a, chunk_savings
+        return eval_summary, chunk_savings
+
+
+def run_retrieval_benchmark(
+    corpus: Dict[str, Any],
+    *,
+    embed_url: Optional[str] = None,
+    embed_batch_size: int = 16,
+    embed_timeout_ms: int = 2500,
+    embed_prompt_style: Optional[str] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Run Part A (Retrieval Quality) and Part B (Chunk Token Savings) on an isolated temp vault."""
+    return _run_corpus_eval(
+        corpus,
+        positive_groups=("ko_inflected", "en_tech", "identifier"),
+        negative_group="negative",
+        embed_url=embed_url,
+        embed_batch_size=embed_batch_size,
+        embed_timeout_ms=embed_timeout_ms,
+        embed_prompt_style=embed_prompt_style,
+        label="Part A",
+    )
+
+
+def run_realistic_benchmark(
+    *,
+    num_notes: int = 500,
+    seed: int = 20261223,
+    embed_url: Optional[str] = None,
+    embed_batch_size: int = 16,
+    embed_timeout_ms: int = 2500,
+    embed_prompt_style: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run Part D (non-saturated realistic bilingual corpus + chunk raw vs capped comparison)."""
+    from benchmarks import external_corpus
+
+    corpus = external_corpus.build_realistic_corpus(num_notes=num_notes, seed=seed)
+    eval_summary, chunk_savings = _run_corpus_eval(
+        corpus,
+        positive_groups=("en_paraphrase", "ko_cross_paraphrase", "multi_topic_trap", "archive_history"),
+        negative_group="negative_oob",
+        embed_url=embed_url,
+        embed_batch_size=embed_batch_size,
+        embed_timeout_ms=embed_timeout_ms,
+        embed_prompt_style=embed_prompt_style,
+        warmup_query="sqlite wal checkpoint",
+        label=f"Part D ({num_notes} notes)",
+    )
+    eval_summary["seed"] = seed
+    eval_summary["chunk_savings"] = chunk_savings
+    return eval_summary
 
 
 def _measure_chunk_savings(
@@ -798,19 +897,43 @@ def run_full_benchmark(
     corpus_path: Path = DEFAULT_CORPUS_PATH,
     scales: Sequence[int] = DEFAULT_SCALES,
     embed_url: Optional[str] = None,
+    embed_batch_size: int = 16,
+    embed_timeout_ms: int = 2500,
+    embed_prompt_style: Optional[str] = None,
+    include_part_d: bool = True,
+    fast: bool = False,
+    part_d_notes: Optional[int] = None,
     repro_cmd: str = "",
 ) -> Dict[str, Any]:
     corpus = load_corpus(corpus_path)
-    part_a, part_b = run_retrieval_benchmark(corpus, embed_url=embed_url)
+    part_a, part_b = run_retrieval_benchmark(
+        corpus,
+        embed_url=embed_url,
+        embed_batch_size=embed_batch_size,
+        embed_timeout_ms=embed_timeout_ms,
+        embed_prompt_style=embed_prompt_style,
+    )
     part_c = run_scale_benchmark(scales)
+    report: Dict[str, Any] = {
+        "part_a_retrieval_quality": part_a,
+        "part_b_chunk_token_savings": part_b,
+        "part_c_scale_latency": part_c,
+    }
+    if include_part_d:
+        d_notes = int(part_d_notes) if part_d_notes is not None else (150 if fast else 500)
+        report["part_d_realistic_nonsaturated"] = run_realistic_benchmark(
+            num_notes=d_notes,
+            embed_url=embed_url,
+            embed_batch_size=embed_batch_size,
+            embed_timeout_ms=embed_timeout_ms,
+            embed_prompt_style=embed_prompt_style,
+        )
     if not repro_cmd:
         scales_arg = ",".join(str(s) for s in scales)
         repro_cmd = f"PYTHONPATH=src python3 benchmarks/run_benchmark.py --scales {scales_arg}"
     return {
         "environment": collect_environment_info(repro_cmd),
-        "part_a_retrieval_quality": part_a,
-        "part_b_chunk_token_savings": part_b,
-        "part_c_scale_latency": part_c,
+        **report,
     }
 
 
@@ -862,6 +985,49 @@ def format_summary_text(report: Dict[str, Any]) -> str:
         lines.append(
             f"{row['notes']:>7,} {row['cold_index_s']:8.3f} {row['incremental_sync_1file_ms']:9.2f} {row['db_size_mb']:7.2f} {row['search_p50_ms']:7.2f}ms {row['search_p95_ms']:7.2f}ms {vs['python_stdlib_p50_ms']:8.2f}ms {np_str:>10}"
         )
+
+    part_d = report.get("part_d_realistic_nonsaturated")
+    if part_d:
+        d_groups = tuple(
+            part_d.get("positive_groups")
+            or ("en_paraphrase", "ko_cross_paraphrase", "multi_topic_trap", "archive_history")
+        )
+        lines.extend(
+            [
+                "",
+                f"--- Part D: Non-Saturated Realistic Corpus ({part_d['corpus']['total_searchable_notes']} notes, "
+                f"{part_d['positive_queries']} pos + {part_d['negative_queries']} neg) ---",
+                f"{'System':<24} {'Group':<20} {'R@1':>6} {'R@3':>6} {'R@5':>6} {'MRR':>7} {'NegSup':>7} {'p95ms':>7}",
+            ]
+        )
+        for sys_name, data in part_d["systems"].items():
+            if data.get("skipped"):
+                lines.append(f"{sys_name:<24} SKIPPED ({data.get('error')})")
+                continue
+            ov = data["overall"]
+            lines.append(
+                f"{sys_name:<24} {'overall':<20} {ov['recall_at_1']:5.1f}% {ov['recall_at_3']:5.1f}% {ov['recall_at_5']:5.1f}% {ov['mrr']:7.4f} {ov['negative_suppression_pct']:6.1f}% {ov['all_p95_latency_ms']:7.2f}"
+            )
+            for grp in d_groups:
+                g = data["by_group"][grp]
+                lines.append(
+                    f"{'':<24} {grp:<20} {g['recall_at_1']:5.1f}% {g['recall_at_3']:5.1f}% {g['recall_at_5']:5.1f}% {g['mrr']:7.4f} {'-':>7} {g['p95_latency_ms']:7.2f}"
+                )
+            extra = f"secret_leak_count={ov['secret_leak_count']} | mean_latency={ov['all_mean_latency_ms']:.2f}ms"
+            if data.get("embed_model"):
+                extra += f" | embed_sync={data.get('embed_sync_ms', 0.0):.0f}ms ({data.get('chunks_total', 0)} chunks)"
+            lines.append(f"  -> {extra}")
+        d_cs = part_d.get("chunk_savings")
+        if d_cs:
+            lines.extend(
+                [
+                    f"Part D Chunk Savings ({d_cs['queries_evaluated']} pos queries):",
+                    f"  Full top-3 files:        {d_cs['full_file_total_chars']:,} chars (~{d_cs['full_file_est_tokens']:,.0f} est. tokens)",
+                    f"  --chunks (raw, k={d_cs['chunk_limit']}):     {d_cs['chunks_raw_total_chars']:,} chars -> {d_cs['raw_reduction_overall_pct']:.1f}% reduction",
+                    f"  --chunks (cap={d_cs['chunk_max_chars']}, k={d_cs['chunk_limit']}): {d_cs['chunks_capped_total_chars']:,} chars -> {d_cs['capped_reduction_overall_pct']:.1f}% reduction",
+                    f"  Section hint hit rate:   {d_cs['section_hint_hits']}/{d_cs['section_hint_total']} ({d_cs['section_hint_hit_rate_pct']:.1f}%)",
+                ]
+            )
     return "\n".join(lines)
 
 
@@ -939,6 +1105,57 @@ def format_markdown_report(report: Dict[str, Any]) -> str:
         lines.append(
             f"| {row['notes']:,} | {row['cold_index_s']:.3f} | {row['incremental_sync_1file_ms']:.2f} | {row['db_size_mb']:.2f} | {row['search_p50_ms']:.2f} | {row['search_p95_ms']:.2f} | {vs['python_stdlib_p50_ms']:.2f} / {vs['python_stdlib_p95_ms']:.2f} | {np_cell} |"
         )
+
+    part_d = report.get("part_d_realistic_nonsaturated")
+    if part_d:
+        d_groups = tuple(
+            part_d.get("positive_groups")
+            or ("en_paraphrase", "ko_cross_paraphrase", "multi_topic_trap", "archive_history")
+        )
+        lines.extend(
+            [
+                "",
+                "## Part D — Non-Saturated Realistic Corpus",
+                "",
+                f"Corpus: **{part_d['corpus']['total_searchable_notes']}** realistic bilingual EN/KO technical notes "
+                f"(+1 excluded `{part_d['corpus']['canary_path']}`). Queries: **{part_d['positive_queries']}** positive "
+                f"+ **{part_d['negative_queries']}** negative (including 1 secret canary).",
+                "",
+                "| System | Group | Recall@1 | Recall@3 | Recall@5 | MRR | Neg. Suppression | Mean ms | p95 ms | Secret Leaks |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for sys_name, data in part_d["systems"].items():
+            if data.get("skipped"):
+                lines.append(f"| `{sys_name}` | skipped ({data.get('error')}) | - | - | - | - | - | - | - | - |")
+                continue
+            ov = data["overall"]
+            lines.append(
+                f"| `{sys_name}` | **overall** | {ov['recall_at_1']:.1f}% | {ov['recall_at_3']:.1f}% | {ov['recall_at_5']:.1f}% | {ov['mrr']:.4f} | {ov['negative_suppression_pct']:.1f}% | {ov['all_mean_latency_ms']:.2f} | {ov['all_p95_latency_ms']:.2f} | {ov['secret_leak_count']} |"
+            )
+            for grp in d_groups:
+                g = data["by_group"][grp]
+                lines.append(
+                    f"| `{sys_name}` | `{grp}` | {g['recall_at_1']:.1f}% | {g['recall_at_3']:.1f}% | {g['recall_at_5']:.1f}% | {g['mrr']:.4f} | - | {g['mean_latency_ms']:.2f} | {g['p95_latency_ms']:.2f} | - |"
+                )
+        d_cs = part_d.get("chunk_savings")
+        if d_cs:
+            lines.extend(
+                [
+                    "",
+                    "### Part D — Chunk Retrieval Token Savings (Long Sections > 900 chars)",
+                    "",
+                    f"Evaluated across **{d_cs['queries_evaluated']}** positive queries on Part D's longer technical notes (`chars / 4` est. tokens).",
+                    "",
+                    "| Mode | Total Chars | Est. Tokens | Avg Chars / Query | Reduction (Overall) | Min / Median / Max Reduction |",
+                    "| --- | ---: | ---: | ---: | ---: | --- |",
+                    f"| Full top-3 files | {d_cs['full_file_total_chars']:,} | {d_cs['full_file_est_tokens']:,.0f} | {d_cs['full_file_avg_chars']:.0f} | baseline | - |",
+                    f"| `--chunks` raw (k={d_cs['chunk_limit']}) | {d_cs['chunks_raw_total_chars']:,} | {d_cs['chunks_raw_est_tokens']:,.0f} | {d_cs['chunks_raw_avg_chars']:.0f} | **{d_cs['raw_reduction_overall_pct']:.1f}%** | {d_cs['raw_reduction_min_pct']:.1f}% / {d_cs['raw_reduction_median_pct']:.1f}% / {d_cs['raw_reduction_max_pct']:.1f}% |",
+                    f"| `--chunks` capped ({d_cs['chunk_max_chars']} chars, k={d_cs['chunk_limit']}) | {d_cs['chunks_capped_total_chars']:,} | {d_cs['chunks_capped_est_tokens']:,.0f} | {d_cs['chunks_capped_avg_chars']:.0f} | **{d_cs['capped_reduction_overall_pct']:.1f}%** | {d_cs['capped_reduction_min_pct']:.1f}% / {d_cs['capped_reduction_median_pct']:.1f}% / {d_cs['capped_reduction_max_pct']:.1f}% |",
+                    "",
+                    f"- Expected section hint hit rate inside returned chunks: **{d_cs['section_hint_hits']}/{d_cs['section_hint_total']} ({d_cs['section_hint_hit_rate_pct']:.1f}%)**",
+                ]
+            )
     lines.append("")
     return "\n".join(lines)
 
@@ -967,6 +1184,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default="",
         help="Optional OpenAI-compatible embedding URL for live Hybrid Float16 comparison",
     )
+    parser.add_argument(
+        "--embed-prompt-style",
+        default="",
+        help="Optional embedding prompt style (plain, embeddinggemma, e5)",
+    )
+    parser.add_argument(
+        "--embed-batch-size",
+        type=int,
+        default=16,
+        help="Batch size for embedding sync when --embed-url is set (default: 16)",
+    )
+    parser.add_argument(
+        "--embed-timeout-ms",
+        type=int,
+        default=2500,
+        help="Per-query embedding timeout in ms when --embed-url is set (default: 2500)",
+    )
+    parser.add_argument(
+        "--no-part-d",
+        action="store_true",
+        help="Skip Part D (non-saturated realistic corpus)",
+    )
+    parser.add_argument(
+        "--part-d-notes",
+        type=int,
+        default=None,
+        help="Override Part D note count (default: 500 full / 150 --fast)",
+    )
     args = parser.parse_args(argv)
 
     scales = list(FAST_SCALES) if args.fast else _parse_scales(args.scales)
@@ -977,12 +1222,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         repro_parts.append(f"--scales {','.join(str(s) for s in scales)}")
     if args.embed_url:
         repro_parts.append(f"--embed-url {args.embed_url}")
+    if args.embed_prompt_style:
+        repro_parts.append(f"--embed-prompt-style {args.embed_prompt_style}")
+    if args.no_part_d:
+        repro_parts.append("--no-part-d")
+    if args.part_d_notes is not None:
+        repro_parts.append(f"--part-d-notes {args.part_d_notes}")
     repro_cmd = " ".join(repro_parts)
 
     report = run_full_benchmark(
         corpus_path=Path(args.corpus),
         scales=scales,
         embed_url=args.embed_url or None,
+        embed_batch_size=args.embed_batch_size,
+        embed_timeout_ms=args.embed_timeout_ms,
+        embed_prompt_style=args.embed_prompt_style or None,
+        include_part_d=not args.no_part_d,
+        fast=args.fast,
+        part_d_notes=args.part_d_notes,
         repro_cmd=repro_cmd,
     )
 
