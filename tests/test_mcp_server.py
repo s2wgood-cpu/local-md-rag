@@ -149,6 +149,54 @@ class TestMcpServer(unittest.TestCase):
         audit_payload = json.loads(by_id[8]["result"]["content"][0]["text"])
         self.assertTrue(audit_payload["is_healthy"], f"audit={audit_payload}")
 
+    def test_limit_zero_clamped_and_utf8_reconfigure_safe(self) -> None:
+        from io import StringIO
+        from unittest import mock
+
+        from local_md_rag import mcp_server
+
+        (self.vault / "knowledge" / "extra.md").write_text(
+            "---\ntitle: Worker Scaling\ntags: [worker, docker]\n---\n\n"
+            "# Worker Scaling\n\n## Limits\n\nScale worker count safely under Docker.\n",
+            encoding="utf-8",
+        )
+        db_path = self.vault / ".local-md-rag" / "index.db"
+
+        # limit=0 must clamp to 1 (NOT fall back to 8)
+        res_mem = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "search_memory", "arguments": {"query": "worker docker", "limit": 0}},
+            },
+            vault_dir=self.vault,
+            db_path=db_path,
+        )
+        mem_payload = json.loads(res_mem["result"]["content"][0]["text"])
+        self.assertEqual(len(mem_payload["results"]), 1)
+
+        res_chk = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "search_chunks", "arguments": {"query": "worker docker", "limit": 0}},
+            },
+            vault_dir=self.vault,
+            db_path=db_path,
+        )
+        chk_payload = json.loads(res_chk["result"]["content"][0]["text"])
+        self.assertEqual(len(chk_payload["results"]), 1)
+
+        # serve_stdio must handle redirected StringIO streams without crashing on reconfigure
+        fake_in = StringIO(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n")
+        fake_out = StringIO()
+        with mock.patch.object(sys, "stdin", fake_in), mock.patch.object(sys, "stdout", fake_out):
+            rc = mcp_server.serve_stdio(self.vault, db_path)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(fake_out.getvalue())["result"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

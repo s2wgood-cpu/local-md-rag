@@ -173,6 +173,19 @@ md-rag-search "redis cache" --no-semantic --vault ./starter-vault
 | `MD_RAG_NO_SEMANTIC` | `""` | `1` 설정 시 모든 시맨틱 HTTP 호출 비활성화 |
 | `MD_RAG_NO_LOG` | `""` | `1` 설정 시 `query_log` 기록 비활성화 |
 
+### 볼트별 설정 파일 (`.md-rag.json`)
+
+환경 변수 없이 볼트 루트에 `.md-rag.json`을 두어 기본값을 고정할 수 있습니다(CLI 인자 및 환경 변수가 항상 우선 적용됩니다):
+
+```json
+{
+  "private_dirs": ["secrets", "personal-notes"],
+  "worklog_dir": "work-logs",
+  "embed_model": "nomic-embed-text",
+  "embed_prompt_style": "plain"
+}
+```
+
 ---
 
 ## 테스트 실행

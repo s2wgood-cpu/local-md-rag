@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import time
 from contextlib import contextmanager
@@ -20,18 +21,75 @@ except ImportError:
     _msvcrt = None  # type: ignore[assignment]
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_stale_lockfile(path: Path, stale_seconds: float) -> bool:
+    now = time.time()
+    max_age = max(0.0, float(stale_seconds))
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+
+    if raw:
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            data = None
+        if isinstance(data, dict):
+            pid_val = data.get("pid")
+            if isinstance(pid_val, int) and not isinstance(pid_val, bool):
+                if not _is_pid_alive(pid_val):
+                    return True
+            ts_val = data.get("ts")
+            if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool):
+                if (now - float(ts_val)) >= max_age:
+                    return True
+        else:
+            try:
+                bare_pid = int(raw)
+            except ValueError:
+                bare_pid = 0
+            if bare_pid > 0 and not _is_pid_alive(bare_pid):
+                return True
+
+    try:
+        mtime = path.stat().st_mtime
+        if (now - mtime) >= max_age:
+            return True
+    except OSError:
+        return False
+    return False
+
+
 @contextmanager
 def file_lock(
     lock_path: Path,
     *,
     shared: bool = False,
     timeout_s: float = 30.0,
+    stale_seconds: float = 300.0,
 ) -> Iterator[None]:
     """Acquire an advisory cross-platform lock on ``lock_path``.
 
     - POSIX: ``fcntl.flock`` (``LOCK_SH`` when ``shared=True`` else ``LOCK_EX``).
     - Windows: ``msvcrt.locking`` on byte 0 of the lock file.
-    - Fallback: atomic exclusive lockfile creation using ``os.O_CREAT | os.O_EXCL``.
+    - Fallback: atomic exclusive lockfile creation using ``os.O_CREAT | os.O_EXCL``
+      with dead-PID and stale-timestamp recovery.
     """
     path = Path(lock_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -97,14 +155,21 @@ def file_lock(
             fh.close()
         return
 
-    # Pure-Python portable fallback using atomic lockfile creation
+    # Pure-Python portable fallback using atomic lockfile creation with stale recovery
     fd = -1
     while True:
         try:
             fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
-            os.write(fd, str(os.getpid()).encode("ascii", errors="ignore"))
+            payload = json.dumps({"pid": os.getpid(), "ts": time.time()}).encode("utf-8")
+            os.write(fd, payload)
             break
         except FileExistsError:
+            if _is_stale_lockfile(path, stale_seconds):
+                try:
+                    path.unlink()
+                    continue
+                except OSError:
+                    pass
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"Timed out waiting for lock: {path}")

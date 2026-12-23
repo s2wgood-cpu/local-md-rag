@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from local_md_rag import log_append
+from local_md_rag import config, locking, log_append
 
 
 class TestLogAppend(unittest.TestCase):
@@ -142,6 +146,64 @@ class TestLogAppend(unittest.TestCase):
         combined = master + ("\n" + prev_path.read_text(encoding="utf-8") if prev_path.exists() else "")
         for i in range(12):
             self.assertIn(f"ThreadEntry-{i:02d}", combined)
+
+    def test_fallback_lockfile_recovers_dead_pid_and_stale_timestamp(self) -> None:
+        lock_path = self.vault / ".fallback.lock"
+        with mock.patch.object(locking, "_fcntl", None), mock.patch.object(locking, "_msvcrt", None):
+            # 1. Dead PID lockfile
+            lock_path.write_text(json.dumps({"pid": 999999, "ts": time.time()}), encoding="utf-8")
+            with locking.file_lock(lock_path, timeout_s=1.0, stale_seconds=300.0):
+                self.assertTrue(lock_path.exists())
+                data = json.loads(lock_path.read_text(encoding="utf-8"))
+                self.assertEqual(data["pid"], os.getpid())
+                self.assertIsInstance(data["ts"], (int, float))
+            self.assertFalse(lock_path.exists())
+
+            # 2. Stale timestamp lockfile even with current alive PID
+            lock_path.write_text(json.dumps({"pid": os.getpid(), "ts": time.time() - 600.0}), encoding="utf-8")
+            with locking.file_lock(lock_path, timeout_s=1.0, stale_seconds=300.0):
+                self.assertTrue(lock_path.exists())
+            self.assertFalse(lock_path.exists())
+
+    def test_vault_config_malformed_and_worklog_dir_precedence(self) -> None:
+        # Malformed JSON ignored gracefully
+        cfg_file = self.vault / ".md-rag.json"
+        cfg_file.write_text("{not valid json", encoding="utf-8")
+        self.assertEqual(config.load_vault_config(self.vault), {})
+
+        # Valid config provides defaults when env/override absent
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "private_dirs": ["team-secrets"],
+                    "worklog_dir": "custom-logs",
+                    "embed_model": "cfg-model",
+                    "embed_prompt_style": "e5",
+                }
+            ),
+            encoding="utf-8",
+        )
+        pdirs = config.get_private_dirs(vault_dir=self.vault)
+        self.assertIn("team-secrets", pdirs)
+        self.assertIn("private-vault", pdirs)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MD_RAG_WORKLOG_DIR", None)
+            os.environ.pop("MD_RAG_EMBED_MODEL", None)
+            os.environ.pop("MD_RAG_EMBED_PROMPT_STYLE", None)
+            self.assertEqual(config.resolve_worklog_dir(self.vault), self.vault / "custom-logs")
+            self.assertEqual(config.get_embed_model(vault_dir=self.vault), "cfg-model")
+            self.assertEqual(config.get_embed_prompt_style(vault_dir=self.vault), "e5")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MD_RAG_WORKLOG_DIR": "env-logs",
+                "MD_RAG_EMBED_MODEL": "env-model",
+                "MD_RAG_EMBED_PROMPT_STYLE": "embeddinggemma",
+            },
+        ):
+            self.assertEqual(config.resolve_worklog_dir(self.vault), self.vault / "env-logs")
+            self.assertEqual(config.get_embed_model(vault_dir=self.vault), "env-model")
+            self.assertEqual(config.get_embed_prompt_style(vault_dir=self.vault), "embeddinggemma")
 
 
 if __name__ == "__main__":

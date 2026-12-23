@@ -24,6 +24,7 @@ except ImportError:
     np = None
 
 DEFAULT_SYNC_TIMEOUT_S = 25.0
+DEFAULT_SEMANTIC_MODEL = "openai-compatible"
 DEFAULT_MAX_CHUNK_CHARS = 1600
 DEFAULT_EMBED_TEXT_CAP = 500
 DEFAULT_CONTENT_CAP_CHARS = 1400
@@ -591,6 +592,7 @@ def embed_query_fast(
     prompt_style: Optional[str] = None,
     model: Optional[str] = None,
     api_key: Optional[str] = None,
+    vault_dir: Optional[Path] = None,
 ) -> Tuple[Optional[List[float]], str]:
     """Embed a search query within a strict wall-clock budget."""
     q_clean = config.norm_nfc(query or "").strip()
@@ -602,7 +604,9 @@ def embed_query_fast(
 
     budget_ms = config.get_embed_timeout_ms(timeout_ms)
     deadline = time.perf_counter() + (max(1.0, float(budget_ms)) / 1000.0)
-    prompt = format_query_prompt(q_clean, style=prompt_style)
+    eff_style = config.get_embed_prompt_style(prompt_style, vault_dir=vault_dir)
+    eff_model = config.get_embed_model(model, vault_dir=vault_dir) if model is None else model
+    prompt = format_query_prompt(q_clean, style=eff_style)
     last_err = "timeout"
 
     for idx, endpoint in enumerate(urls):
@@ -620,7 +624,7 @@ def embed_query_fast(
                 endpoint,
                 prompt,
                 timeout_s=per_url_timeout,
-                model=model,
+                model=eff_model,
                 api_key=api_key,
             )
             return (vecs[0], endpoint)
@@ -693,7 +697,7 @@ def _score_categories(
 
 
 def _safe_resolve_vault_file(root_resolved: Path, rel_path: str) -> Optional[Path]:
-    private_dirs = config.get_private_dirs()
+    private_dirs = config.get_private_dirs(vault_dir=root_resolved)
     parts = [config.norm_nfc(p) for p in rel_path.replace("\\", "/").lstrip("/").split("/") if p]
     if not parts or config.is_excluded_parts(parts, private_dirs=private_dirs):
         return None
@@ -758,9 +762,14 @@ def sync_embeddings(
     safe_batch = max(1, int(batch_size or 1))
     tier_filter = resolve_embed_tiers(tiers)
     urls = config.get_embed_urls(embed_urls=embed_urls)
-    private_dirs = config.get_private_dirs()
-    eff_style = config.get_embed_prompt_style(prompt_style)
-    eff_model = config.get_embed_model() if model is None else model
+    private_dirs = config.get_private_dirs(vault_dir=root_resolved)
+    resolved_prompt_style = config.get_embed_prompt_style(prompt_style, vault_dir=root_resolved)
+    resolved_model = (
+        config.get_embed_model(vault_dir=root_resolved) if model is None else str(model).strip()
+    )
+    eff_style = resolved_prompt_style
+    eff_model = resolved_model
+    active_model = f"{resolved_model or DEFAULT_SEMANTIC_MODEL}:{resolved_prompt_style}"
 
     if not urls:
         return {
@@ -794,6 +803,18 @@ def sync_embeddings(
         ensure_semantic_schema(conn)
         config.secure_db_permissions(db_path, newly_created=not existed_before)
 
+        effective_force = bool(force)
+        row_model = conn.execute(
+            "SELECT value FROM meta_info WHERE key = 'semantic_model'"
+        ).fetchone()
+        prev_model = str(row_model[0]).strip() if row_model and row_model[0] else ""
+        if prev_model and prev_model != active_model:
+            effective_force = True
+            if progress_cb:
+                progress_cb(
+                    f"Embedding model/style changed ({prev_model} -> {active_model}); forcing full re-embed..."
+                )
+
         meta_map: Dict[str, Tuple[str, float, str, str]] = {
             str(r[0]): (str(r[1]), float(r[2]), str(r[3] or ""), str(r[4] or ""))
             for r in conn.execute("SELECT rel_path, tier, tier_weight, title, updated FROM notes_meta")
@@ -822,7 +843,7 @@ def sync_embeddings(
             str(r[0]): (int(r[1]), bytes(r[2]))
             for r in conn.execute("SELECT name, dim, vec FROM category_centroids")
         }
-        need_centroids = force or any(name not in existing_centroids for name in SEMANTIC_CATEGORIES)
+        need_centroids = effective_force or any(name not in existing_centroids for name in SEMANTIC_CATEGORIES)
         centroids: List[Tuple[str, Tuple[float, ...]]] = []
         errors = 0
 
@@ -835,7 +856,7 @@ def sync_embeddings(
             for start in range(0, len(cat_prompts), safe_batch):
                 sub_prompts = cat_prompts[start : start + safe_batch]
                 vecs, used_url, _ = _embed_texts_with_failover(
-                    urls, preferred_url, sub_prompts, timeout_s, model=model, api_key=api_key
+                    urls, preferred_url, sub_prompts, timeout_s, model=eff_model, api_key=api_key
                 )
                 if vecs is not None:
                     preferred_url = used_url
@@ -843,7 +864,7 @@ def sync_embeddings(
                 else:
                     for sp in sub_prompts:
                         s_vecs, s_url, s_err = _embed_texts_with_failover(
-                            urls, preferred_url, [sp], timeout_s, model=model, api_key=api_key
+                            urls, preferred_url, [sp], timeout_s, model=eff_model, api_key=api_key
                         )
                         if s_vecs is not None:
                             preferred_url = s_url
@@ -942,7 +963,7 @@ def sync_embeddings(
 
             chunks_total += len(chunks)
 
-            if not force and len(existing_rows) == len(chunks):
+            if not effective_force and len(existing_rows) == len(chunks):
                 all_match = True
                 for ex, ch in zip(existing_rows, chunks):
                     if (
@@ -960,7 +981,7 @@ def sync_embeddings(
                     continue
 
             reuse_by_hash: Dict[str, Tuple[int, bytes, str, str]] = {}
-            if not force:
+            if not effective_force:
                 for ex in existing_rows:
                     reuse_by_hash[str(ex[1])] = (int(ex[5]), bytes(ex[6]), str(ex[7]), str(ex[8]))
 
@@ -970,7 +991,7 @@ def sync_embeddings(
 
             for i, ch in enumerate(chunks):
                 ch_hash = ch["content_hash"]
-                if not force and ch_hash in reuse_by_hash:
+                if not effective_force and ch_hash in reuse_by_hash:
                     dim, vec_blob, top_cat, cat_json = reuse_by_hash[ch_hash]
                     prepared_rows[i] = (
                         rp,
@@ -1002,7 +1023,7 @@ def sync_embeddings(
                 sub_idx = pending_indices[start : start + safe_batch]
                 sub_prompts = pending_prompts[start : start + safe_batch]
                 vecs, used_url, _ = _embed_texts_with_failover(
-                    urls, preferred_url, sub_prompts, timeout_s, model=model, api_key=api_key
+                    urls, preferred_url, sub_prompts, timeout_s, model=eff_model, api_key=api_key
                 )
                 if vecs is not None:
                     preferred_url = used_url
@@ -1011,7 +1032,7 @@ def sync_embeddings(
                     paired_results = []
                     for ci, cp in zip(sub_idx, sub_prompts):
                         s_vecs, s_url, s_err = _embed_texts_with_failover(
-                            urls, preferred_url, [cp], timeout_s, model=model, api_key=api_key
+                            urls, preferred_url, [cp], timeout_s, model=eff_model, api_key=api_key
                         )
                         if s_vecs is not None:
                             preferred_url = s_url
@@ -1073,10 +1094,9 @@ def sync_embeddings(
                 conn.execute("DELETE FROM chunk_embeddings WHERE rel_path = ?", (rp,))
                 conn.commit()
 
-        model_label = eff_model or f"openai-compat:{eff_style}"
         conn.execute(
             "INSERT OR REPLACE INTO meta_info (key, value) VALUES ('semantic_model', ?)",
-            (model_label,),
+            (active_model,),
         )
         conn.execute(
             "INSERT OR REPLACE INTO meta_info (key, value) VALUES ('last_embed_sync_ts', ?)",
@@ -1108,6 +1128,7 @@ def sync_embeddings(
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "embed_url": preferred_url,
         "prompt_style": eff_style,
+        "semantic_model": active_model,
     }
 
 
@@ -1140,13 +1161,14 @@ def search_semantic_chunks(
     archive_intent: bool = False,
     category: Optional[str] = None,
     category_only: bool = False,
+    vault_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Fast cosine similarity search over float16 chunk_embeddings rows."""
     q_norm = l2_normalize(query_vec)
     if not q_norm:
         return []
 
-    private_dirs = config.get_private_dirs()
+    private_dirs = config.get_private_dirs(vault_dir=vault_dir)
     resolved_cat = resolve_category(category) if category else None
     allowed_set: Optional[Set[str]] = (
         {config.norm_nfc(p).replace("\\", "/").lstrip("/") for p in allowed_paths}
@@ -1261,7 +1283,7 @@ def extract_fts_chunks(
     root_resolved = Path(vault_dir).resolve()
     safe_limit = max(1, int(limit or 8))
     clean_terms = [config.norm_nfc(t).lower() for t in query_terms if t and len(str(t).strip()) >= 2]
-    private_dirs = config.get_private_dirs()
+    private_dirs = config.get_private_dirs(vault_dir=root_resolved)
 
     candidates: List[Dict[str, Any]] = []
     for f_rank, note in enumerate(fts_results):

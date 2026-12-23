@@ -74,6 +74,49 @@ class TestAuditor(unittest.TestCase):
         self.assertIn("work-logs/2026-12-20_stray.md", report["fragmented_files"])
         self.assertTrue(any("badorder.md" in s for s in report["worklog_order_warnings"]))
 
+    def test_mixed_date_and_datetime_same_day_order(self) -> None:
+        (self.vault / "work-logs" / "00_INDEX.md").write_text(
+            "# Index\n\n- [[work-logs/projects/mixed]]\n- [[work-logs/projects/badtime]]\n",
+            encoding="utf-8",
+        )
+        mixed = self.vault / "work-logs" / "projects" / "mixed.md"
+        mixed.write_text(
+            "# Mixed\n\n<!-- LOG_TOP -->\n\n"
+            "### 2026-12-01 - Date-only on top\n- a\n\n"
+            "### 2026-12-01 09:00 - Timed same day below\n- b\n\n"
+            "### 2026-12-01 - Another date-only same day\n- c\n\n"
+            "### 2026-11-30 23:59 - Older date\n- d\n",
+            encoding="utf-8",
+        )
+        badtime = self.vault / "work-logs" / "projects" / "badtime.md"
+        badtime.write_text(
+            "# BadTime\n\n<!-- LOG_TOP -->\n\n"
+            "### 2026-12-01 09:00 - Earlier time first\n- a\n\n"
+            "### 2026-12-01 14:30 - Later time below\n- b\n",
+            encoding="utf-8",
+        )
+
+        report = auditor.audit_vault(self.vault)
+        warnings = report["worklog_order_warnings"]
+        self.assertFalse(any("mixed.md" in s for s in warnings), f"False warning: {warnings}")
+        self.assertTrue(any("badtime.md" in s for s in warnings), f"Missed time order warning: {warnings}")
+
+    def test_vault_config_private_dirs(self) -> None:
+        (self.vault / ".md-rag.json").write_text(
+            '{"private_dirs": ["my-secret-dir"]}',
+            encoding="utf-8",
+        )
+        (self.vault / "my-secret-dir").mkdir()
+        (self.vault / "my-secret-dir" / "hidden.md").write_text(
+            "# Hidden\n\n[[broken-secret]]\n",
+            encoding="utf-8",
+        )
+        (self.vault / "work-logs" / "00_INDEX.md").write_text("# Index\n", encoding="utf-8")
+
+        report = auditor.audit_vault(self.vault)
+        self.assertTrue(report["is_healthy"], f"Unexpected issues: {report}")
+        self.assertEqual(report["total_files"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

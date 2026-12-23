@@ -87,16 +87,16 @@ KO_STOPWORDS: frozenset[str] = frozenset(
 
 ARCHIVE_QUERY_KEYWORDS: Tuple[str, ...] = (
     "archive",
+    "archived",
     "previous",
     "legacy",
     "deprecated",
-    "obsolete",
     "이전",
     "아카이브",
     "구버전",
-    "과거",
     "폐기",
     "예전",
+    "과거",
 )
 
 # Universal bilingual tech/dev synonym map
@@ -516,7 +516,7 @@ def _walk_vault_markdown(vault_dir: Path) -> Dict[str, Tuple[Path, float, int]]:
     results: Dict[str, Tuple[Path, float, int]] = {}
     if not vault_dir.exists() or not vault_dir.is_dir():
         return results
-    private_dirs = config.get_private_dirs()
+    private_dirs = config.get_private_dirs(vault_dir=vault_dir)
     root_resolved = vault_dir.resolve()
 
     for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
@@ -610,7 +610,7 @@ def sync_index(
     if existed_before:
         config.secure_db_permissions(resolved_db, newly_created=False)
 
-    private_dirs = config.get_private_dirs()
+    private_dirs = config.get_private_dirs(vault_dir=resolved_vault)
     conn = sqlite3.connect(str(resolved_db), timeout=15.0)
     try:
         try:
@@ -1020,7 +1020,7 @@ def _score_and_rank_rows(
     if not groups:
         return []
 
-    private_dirs = config.get_private_dirs()
+    private_dirs = config.get_private_dirs(vault_dir=vault_dir)
     where_extra: List[str] = []
     params_extra: List[Any] = []
     if active_only:
@@ -1578,6 +1578,7 @@ def search_vault(
                     embed_urls=configured_urls,
                     preferred_url=pref_url,
                     timeout_ms=embed_timeout_ms,
+                    vault_dir=resolved_vault,
                 )
                 if q_vec is not None:
                     sem_chunks = sem.search_semantic_chunks(
@@ -1590,6 +1591,7 @@ def search_vault(
                         archive_intent=plan["is_archival_query"],
                         category=resolved_cat,
                         category_only=category_only,
+                        vault_dir=resolved_vault,
                     )
                     for ch in sem_chunks:
                         rp = str(ch["rel_path"])
@@ -1677,6 +1679,7 @@ def search_vault(
                     embed_urls=configured_urls,
                     preferred_url=pref_url,
                     timeout_ms=embed_timeout_ms,
+                    vault_dir=resolved_vault,
                 )
                 if q_vec is None:
                     semantic_status = f"fallback:{url_or_err}"
@@ -1693,6 +1696,7 @@ def search_vault(
                         archive_intent=plan["is_archival_query"],
                         category=resolved_cat,
                         category_only=category_only,
+                        vault_dir=resolved_vault,
                     )
                     best_by_path: Dict[str, Dict[str, Any]] = {}
                     for ch in sem_chunks:
@@ -1848,7 +1852,7 @@ def get_index_stats(
     """Return index statistics including note counts, chunk counts, and private exclusion check."""
     resolved_vault = config.resolve_vault_dir(vault_dir)
     resolved_db = config.resolve_db_path(resolved_vault, db_path)
-    private_dirs = config.get_private_dirs()
+    private_dirs = config.get_private_dirs(vault_dir=resolved_vault)
 
     if not resolved_db.exists():
         return {

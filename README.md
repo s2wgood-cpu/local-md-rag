@@ -169,6 +169,19 @@ md-rag-search "redis cache" --no-semantic --vault ./starter-vault
 | `MD_RAG_NO_SEMANTIC` | `""` | Set to `1` to disable all semantic HTTP calls |
 | `MD_RAG_NO_LOG` | `""` | Set to `1` to disable query telemetry in `query_log` |
 
+### Per-Vault Config (`.md-rag.json`)
+
+Optionally place a `.md-rag.json` file at the root of your vault to pin defaults without environment variables (CLI flags and env vars still take precedence):
+
+```json
+{
+  "private_dirs": ["secrets", "personal-notes"],
+  "worklog_dir": "work-logs",
+  "embed_model": "nomic-embed-text",
+  "embed_prompt_style": "plain"
+}
+```
+
 ---
 
 ## Running Tests

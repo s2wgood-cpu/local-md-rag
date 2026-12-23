@@ -98,6 +98,28 @@ def _walk_non_private_markdown(root_resolved: Path, private_dirs: frozenset[str]
     return sorted(files)
 
 
+def _parse_worklog_stamp(stamp: str) -> Optional[Tuple[int, int, int, int, int, int]]:
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}):(\d{2}))?$", stamp.strip())
+    if not m:
+        return None
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if m.group(4) is not None and m.group(5) is not None:
+        return (y, mo, d, 1, int(m.group(4)), int(m.group(5)))
+    return (y, mo, d, 0, 0, 0)
+
+
+def _is_out_of_order(prev_stamp: str, next_stamp: str) -> bool:
+    p = _parse_worklog_stamp(prev_stamp)
+    n = _parse_worklog_stamp(next_stamp)
+    if p is None or n is None:
+        return prev_stamp < next_stamp
+    if p[:3] != n[:3]:
+        return p[:3] < n[:3]
+    if p[3] == 1 and n[3] == 1:
+        return (p[4], p[5]) < (n[4], n[5])
+    return False
+
+
 def audit_vault(
     vault_dir: Optional[Path] = None,
     *,
@@ -116,7 +138,7 @@ def audit_vault(
         }
 
     root_resolved = resolved_vault.resolve()
-    private_dirs = config.get_private_dirs()
+    private_dirs = config.get_private_dirs(vault_dir=root_resolved)
     wl_root, proj_dir, _ = config.resolve_worklog_subdirs(root_resolved, worklog_dir)
 
     all_md_files = _walk_non_private_markdown(root_resolved, private_dirs)
@@ -235,7 +257,7 @@ def audit_vault(
                 issues.append(f"exceeds {max_active_bytes // 1024}KB ({st_size / 1024:.1f}KB)")
             stamps = TS_RE.findall(tail_txt)
             for a, b in zip(stamps, stamps[1:]):
-                if a < b:
+                if _is_out_of_order(a, b):
                     issues.append(f"out of newest-first order ({a} < {b})")
                     break
             if issues:

@@ -92,32 +92,34 @@ def init_project_log(
     proj_dir.mkdir(parents=True, exist_ok=True)
     slug = _sanitize_project_name(project)
     master = proj_dir / f"{slug}.md"
-    if master.exists():
-        return master
+    lock_path = proj_dir / f".{slug}.lock"
+    with file_lock(lock_path):
+        if master.exists():
+            return master
 
-    today = _now_local().strftime("%Y-%m-%d")
-    display_title = title.strip() if title and title.strip() else slug
-    rel_wl = wl_root.name
-    rel_arch = f"{rel_wl}/{arch_dir.name}/{slug}_prev"
-    rel_index = f"{rel_wl}/00_INDEX"
+        today = _now_local().strftime("%Y-%m-%d")
+        display_title = title.strip() if title and title.strip() else slug
+        rel_wl = wl_root.name
+        rel_arch = f"{rel_wl}/{arch_dir.name}/{slug}_prev"
+        rel_index = f"{rel_wl}/00_INDEX"
 
-    txt = (
-        "---\n"
-        f'title: "{display_title} Work Log"\n'
-        "type: work-log\n"
-        "tags: [worklog]\n"
-        f"updated: {today}\n"
-        "---\n\n"
-        f"# {display_title}\n\n"
-        f"> Index: [[{rel_index}|Work Log Index]] · Archive: [[{rel_arch}|Previous Entries]]\n\n"
-        "## Active State\n\n"
-        f"- **Status**: Initialized on {today}\n\n"
-        "---\n\n"
-        f"{LOG_TOP_MARKER}\n\n"
-        "---\n"
-        f"> **Parent**: [[{rel_index}]] | [[{rel_arch}]]\n"
-    )
-    master.write_text(txt, encoding="utf-8")
+        txt = (
+            "---\n"
+            f'title: "{display_title} Work Log"\n'
+            "type: work-log\n"
+            "tags: [worklog]\n"
+            f"updated: {today}\n"
+            "---\n\n"
+            f"# {display_title}\n\n"
+            f"> Index: [[{rel_index}|Work Log Index]] · Archive: [[{rel_arch}|Previous Entries]]\n\n"
+            "## Active State\n\n"
+            f"- **Status**: Initialized on {today}\n\n"
+            "---\n\n"
+            f"{LOG_TOP_MARKER}\n\n"
+            "---\n"
+            f"> **Parent**: [[{rel_index}]] | [[{rel_arch}]]\n"
+        )
+        master.write_text(txt, encoding="utf-8")
     return master
 
 

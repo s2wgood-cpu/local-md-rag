@@ -398,6 +398,71 @@ class TestSemanticEngine(unittest.TestCase):
             self.assertEqual(exact["semantic_status"], "skipped_fts_strong")
             self.assertEqual(exact["results"][0]["rel_path"], "rules/server-price.md")
 
+    def test_model_or_prompt_style_change_forces_full_reembed(self) -> None:
+        env_v1 = {
+            "MD_RAG_EMBED_URL": self.base_url,
+            "MD_RAG_EMBED_MODEL": "model-v1",
+            "MD_RAG_EMBED_PROMPT_STYLE": "plain",
+        }
+        with mock.patch.dict(os.environ, env_v1):
+            r1 = semantic.sync_embeddings(self.vault, self.db, batch_size=2)
+            self.assertTrue(r1["ok"])
+            expected_chunks = r1["chunks_embedded"]
+            self.assertGreater(expected_chunks, 0)
+            conn = sqlite3.connect(str(self.db))
+            try:
+                m1 = conn.execute(
+                    "SELECT value FROM meta_info WHERE key = 'semantic_model'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(m1, "model-v1:plain")
+
+        # Change model without force -> automatic full re-embed
+        self.state.reset()
+        env_v2 = {
+            "MD_RAG_EMBED_URL": self.base_url,
+            "MD_RAG_EMBED_MODEL": "model-v2",
+            "MD_RAG_EMBED_PROMPT_STYLE": "plain",
+        }
+        with mock.patch.dict(os.environ, env_v2):
+            r2 = semantic.sync_embeddings(self.vault, self.db, batch_size=2)
+            self.assertTrue(r2["ok"])
+            self.assertEqual(r2["notes_skipped"], 0)
+            self.assertEqual(r2["chunks_reused"], 0)
+            self.assertEqual(r2["chunks_embedded"], expected_chunks)
+            self.assertGreater(len(self.state.requests), 0)
+            conn = sqlite3.connect(str(self.db))
+            try:
+                m2 = conn.execute(
+                    "SELECT value FROM meta_info WHERE key = 'semantic_model'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(m2, "model-v2:plain")
+
+        # Change prompt style without force -> automatic full re-embed
+        self.state.reset()
+        env_e5 = {
+            "MD_RAG_EMBED_URL": self.base_url,
+            "MD_RAG_EMBED_MODEL": "model-v2",
+            "MD_RAG_EMBED_PROMPT_STYLE": "e5",
+        }
+        with mock.patch.dict(os.environ, env_e5):
+            r3 = semantic.sync_embeddings(self.vault, self.db, batch_size=2)
+            self.assertTrue(r3["ok"])
+            self.assertEqual(r3["notes_skipped"], 0)
+            self.assertEqual(r3["chunks_reused"], 0)
+            self.assertEqual(r3["chunks_embedded"], expected_chunks)
+            conn = sqlite3.connect(str(self.db))
+            try:
+                m3 = conn.execute(
+                    "SELECT value FROM meta_info WHERE key = 'semantic_model'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(m3, "model-v2:e5")
+
 
 if __name__ == "__main__":
     unittest.main()

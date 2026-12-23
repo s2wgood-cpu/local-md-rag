@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import unicodedata
 from pathlib import Path
-from typing import Collection, List, Optional, Sequence, Set, Union
+from typing import Any, Collection, Dict, List, Optional, Sequence, Set, Union
 from urllib.parse import urlsplit, urlunsplit
 
 DEFAULT_PRIVATE_DIRS: frozenset[str] = frozenset(
@@ -26,6 +27,7 @@ DEFAULT_PRIVATE_DIRS: frozenset[str] = frozenset(
 DEFAULT_EMBED_TIMEOUT_MS = 800
 DEFAULT_WORKLOG_DIRNAME = "work-logs"
 KO_WORKLOG_DIRNAME = "작업-로그"
+VAULT_CONFIG_FILENAME = ".md-rag.json"
 VALID_PROMPT_STYLES: frozenset[str] = frozenset({"plain", "embeddinggemma", "e5"})
 
 
@@ -34,9 +36,34 @@ def norm_nfc(text: str) -> str:
     return unicodedata.normalize("NFC", text or "")
 
 
-def get_private_dirs(extra: Optional[Collection[str]] = None) -> frozenset[str]:
+def load_vault_config(vault_dir: Optional[Union[str, Path]]) -> Dict[str, Any]:
+    """Load optional ``<vault>/.md-rag.json`` config (returns {} if missing or invalid)."""
+    if vault_dir is None or not str(vault_dir).strip():
+        return {}
+    cfg_path = Path(vault_dir) / VAULT_CONFIG_FILENAME
+    try:
+        if not cfg_path.is_file():
+            return {}
+        raw = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def get_private_dirs(
+    extra: Optional[Collection[str]] = None,
+    *,
+    vault_dir: Optional[Union[str, Path]] = None,
+) -> frozenset[str]:
     """Return hard-excluded directory names (defaults are ALWAYS included)."""
     merged: Set[str] = set(DEFAULT_PRIVATE_DIRS)
+    vault_cfg = load_vault_config(vault_dir)
+    cfg_private = vault_cfg.get("private_dirs")
+    if isinstance(cfg_private, (list, tuple, set)):
+        for part in cfg_private:
+            cleaned = norm_nfc(str(part).strip()).strip("/\\")
+            if cleaned:
+                merged.add(cleaned)
     env_raw = os.environ.get("MD_RAG_PRIVATE_DIRS", "")
     if env_raw.strip():
         for part in env_raw.split(","):
@@ -102,6 +129,10 @@ def resolve_worklog_dir(
     env_dir = os.environ.get("MD_RAG_WORKLOG_DIR", "").strip()
     if env_dir:
         cand = Path(env_dir).expanduser()
+        return cand if cand.is_absolute() else root / cand
+    cfg_dir = load_vault_config(root).get("worklog_dir")
+    if isinstance(cfg_dir, str) and cfg_dir.strip():
+        cand = Path(cfg_dir.strip()).expanduser()
         return cand if cand.is_absolute() else root / cand
     en_dir = root / DEFAULT_WORKLOG_DIRNAME
     if en_dir.exists():
@@ -188,12 +219,36 @@ def get_embed_api_key() -> str:
     return os.environ.get("MD_RAG_EMBED_API_KEY", "").strip()
 
 
-def get_embed_model() -> str:
-    return os.environ.get("MD_RAG_EMBED_MODEL", "").strip()
+def get_embed_model(
+    override: Optional[str] = None,
+    *,
+    vault_dir: Optional[Union[str, Path]] = None,
+) -> str:
+    if override is not None and str(override).strip():
+        return str(override).strip()
+    env_model = os.environ.get("MD_RAG_EMBED_MODEL", "").strip()
+    if env_model:
+        return env_model
+    cfg_model = load_vault_config(vault_dir).get("embed_model")
+    if isinstance(cfg_model, str) and cfg_model.strip():
+        return cfg_model.strip()
+    return ""
 
 
-def get_embed_prompt_style(override: Optional[str] = None) -> str:
-    raw = (override if override is not None else os.environ.get("MD_RAG_EMBED_PROMPT_STYLE", "plain"))
+def get_embed_prompt_style(
+    override: Optional[str] = None,
+    *,
+    vault_dir: Optional[Union[str, Path]] = None,
+) -> str:
+    if override is not None and str(override).strip():
+        raw = str(override)
+    else:
+        env_style = os.environ.get("MD_RAG_EMBED_PROMPT_STYLE", "").strip()
+        if env_style:
+            raw = env_style
+        else:
+            cfg_style = load_vault_config(vault_dir).get("embed_prompt_style")
+            raw = cfg_style if isinstance(cfg_style, str) and cfg_style.strip() else "plain"
     style = str(raw or "plain").strip().lower()
     return style if style in VALID_PROMPT_STYLES else "plain"
 

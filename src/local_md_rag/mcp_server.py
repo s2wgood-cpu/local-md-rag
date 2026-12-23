@@ -111,6 +111,12 @@ def _tool_result(payload: Any, *, is_error: bool = False) -> Dict[str, Any]:
     }
 
 
+def _parse_limit(arguments: Dict[str, Any], default: int = 8) -> int:
+    raw = arguments.get("limit")
+    value = default if raw is None else int(raw)
+    return max(1, min(100, value))
+
+
 def _dispatch_tool(
     name: str,
     arguments: Dict[str, Any],
@@ -126,7 +132,7 @@ def _dispatch_tool(
             query,
             vault_dir=vault_dir,
             db_path=db_path,
-            limit=int(arguments.get("limit") or 8),
+            limit=_parse_limit(arguments, 8),
             active_only=bool(arguments.get("active_only", False)),
             folder=str(arguments.get("folder") or ""),
             semantic=sem_flag,
@@ -142,7 +148,7 @@ def _dispatch_tool(
             query,
             vault_dir=vault_dir,
             db_path=db_path,
-            limit=int(arguments.get("limit") or 8),
+            limit=_parse_limit(arguments, 8),
             active_only=bool(arguments.get("active_only", False)),
             folder=str(arguments.get("folder") or ""),
             chunks=True,
@@ -251,6 +257,12 @@ def handle_request(
 
 
 def serve_stdio(vault_dir: Path, db_path: Path) -> int:
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
     _log_err(f"Starting stdio server v{__version__} (vault={vault_dir}, db={db_path})")
     for raw_line in sys.stdin:
         line = raw_line.strip()
