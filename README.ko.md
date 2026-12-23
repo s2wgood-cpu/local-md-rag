@@ -7,11 +7,13 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 [![Release](https://img.shields.io/github/v/release/s2wgood-cpu/local-md-rag)](https://github.com/s2wgood-cpu/local-md-rag/releases)
 
-**Claude Code · Cursor · Codex · Gemini CLI · Obsidian용 제로 의존성 로컬 마크다운 AI 메모리 레이어.**
+**AI(Claude Code · Cursor · Codex · Gemini CLI)가 어제 작업한 내 마크다운/옵시디언 메모를 까먹지 않고 0.02초 만에 찾아 읽게 해주는 로컬 AI 장기 기억 도구(로컬 RAG)입니다.**
 
 Docker·Qdrant·Chroma가 과한 **`50–5,000`개 개인·팀 마크다운 노트**에 딱 맞춰 설계했습니다. **한국어 + 영어 하이브리드 SQLite FTS5**, **2단계 자동 회전 작업로그**(`## Active State` + `_prev.md` / `_YYYY-MM.md`로 메모리 노후화 방지), **내장 stdio MCP 서버**, **3D 지식 관측소(`md-rag-ui`)**를 외부 pip/npm 의존성 0개로 제공합니다. 기본 100% 오프라인으로 즉시 동작하며, 필요 시 OpenAI 호환 `/v1/embeddings` 서버(Ollama, `llama.cpp`, LM Studio, vLLM, OpenAI)를 연결해 float16 벡터 검색으로 확장할 수 있습니다.
 
 [English](README.md) · [한국어](README.ko.md) · [벤치마크](docs/BENCHMARKS.md) · [아키텍처](docs/ARCHITECTURE.md) · [보안](SECURITY.md) · [변경 로그](CHANGELOG.md)
+
+**처음이세요?** [30초 만에 이해하기](#30초-만에-이해하기) → [10초 빠른 시작](#10초-빠른-시작) → [처음 해 볼 세 가지](#처음-해-볼-세-가지)
 
 ![local-md-rag AI 메모리 관제실 — 3D 4단 계층 지식 그래프](docs/assets/observatory-3d-dark.png)
 
@@ -23,6 +25,25 @@ Docker·Qdrant·Chroma가 과한 **`50–5,000`개 개인·팀 마크다운 노�
 ![정밀 청크 검색 및 토큰 절약](docs/assets/observatory-chunks.png)
 
 </details>
+
+---
+
+## 30초 만에 이해하기
+
+AI는 새 대화를 열면 어제까지 뭘 고쳤는지, 어디에 적어뒀는지 잊어버립니다. 그렇다고 매번 메모 파일 전체를 읽히면 **토큰과 시간만 낭비**됩니다. `local-md-rag`는 **내 컴퓨터 메모장을 AI가 필요한 문단만 쏙 뽑아 읽는 장기 기억**으로 바꿔 줍니다.
+
+| 쓰기 전 | 쓰고 난 뒤 |
+| :--- | :--- |
+| 새 세션 열 때마다 "저번에 고쳤던 거 어디 있지?" 반복 | `## Active State`와 최신순 작업로그로 **이전 작업을 바로 이어받기** |
+| AI에게 메모 파일을 통째로 읽혀 토큰이 줄줄 샘 | 관련 **섹션(문단)만 잘라 넘겨 토큰 최대 `77.9%` 절약** (긴 문서는 `44.5%`) |
+| 외부 벡터 DB·Docker 띄우고 클라우드에 올리기 부담스러움 | **외부 패키지 0개**, 내 PC 안에서만 `5,000`노트 **`0.02초`** 검색 · 개인 폴더 완전 격리 |
+| 한국어 조사나 영어 섞인 메모가 잘 안 찾아짐 | 한국어 조사 제거 + 식별자 분리 기본 내장, 원하면 `embeddinggemma-2` 등 **하이브리드 벡터 구출(`KO→EN R@5 28% → 92%`)** |
+
+### 처음 해 볼 세 가지
+
+1. **바로 실행해 보기**: `uvx --from local-md-rag md-rag-search --stats --vault ./starter-vault`
+2. **토큰 아끼며 검색하기**: `uvx --from local-md-rag md-rag-search "원하는 주제" --chunks --vault ./starter-vault`
+3. **내 기억을 3D로 보기**: `uvx --from local-md-rag md-rag-ui --vault ./starter-vault`
 
 ---
 
