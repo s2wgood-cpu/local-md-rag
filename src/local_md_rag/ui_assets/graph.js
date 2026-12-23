@@ -32,6 +32,10 @@
   var DEFAULT_FOCAL = 1450;
   var DEFAULT_LAYER_DEPTH = 155;
   var PITCH_LIMIT = 1.25;
+  var NEAR_PLANE = 65;
+  var NEAR_FADE_END = 210;
+  var Z_OFFSET_MIN = -1200;
+  var Z_OFFSET_MAX = 1350;
 
   var STRATA = [
     { index: 0, key: "core", label: "Core / MOC", mult: -1.35 },
@@ -271,7 +275,8 @@
       focal: DEFAULT_FOCAL,
       scale: 1,
       panX: 0,
-      panY: 0
+      panY: 0,
+      zOffset: 0
     };
     this.centroid = { x: 0, y: 0, z: 0 };
     this.ringRadius = 240;
@@ -280,6 +285,8 @@
     this.projAnim = null;
     this.camAnim = null;
     this.orbitVel = { yaw: 0, pitch: 0 };
+    this.dollyVel = 0;
+    this._lastEmittedZ = null;
 
     this.nodes = [];
     this.nodeById = new Map();
@@ -373,6 +380,7 @@
     this.resize();
     this._emitPauseState();
     this._emitProjectionState();
+    this._emitDepth();
   }
 
   ObservatoryGraph.prototype.destroy = function () {
@@ -541,10 +549,72 @@
     var y2 = py * cosP - z1 * sinP;
     var z2 = py * sinP + z1 * cosP;
     var focal = cam.focal;
-    var persp = focal / Math.max(220, focal + z2);
+    var blend = camOverride ? 1 : this.projBlend;
+    var zOff = (cam.zOffset || 0) * blend;
+    var relZ = (focal + z2) - zOff;
+    var behindCamera = relZ <= NEAR_PLANE;
+    var persp = behindCamera ? (focal / NEAR_PLANE) : (focal / relZ);
     var sx = this.width * 0.5 + cam.panX + x1 * persp * cam.scale;
     var sy = this.height * 0.5 + cam.panY + y2 * persp * cam.scale;
-    return { x1: x1, z1: z1, y2: y2, z2: z2, persp: persp, sx: sx, sy: sy };
+    return {
+      x1: x1,
+      z1: z1,
+      y2: y2,
+      z2: z2,
+      cx3d: x1,
+      cy3d: y2,
+      relZ: relZ,
+      behindCamera: behindCamera,
+      persp: persp,
+      sx: sx,
+      sy: sy
+    };
+  };
+
+  ObservatoryGraph.prototype._projectClippedSegment = function (ps, pt) {
+    var aBehind = ps.relZ <= NEAR_PLANE;
+    var bBehind = pt.relZ <= NEAR_PLANE;
+    if (aBehind && bBehind) return null;
+
+    var sx0 = ps.sx;
+    var sy0 = ps.sy;
+    var sx1 = pt.sx;
+    var sy1 = pt.sy;
+    var clipped = false;
+
+    if (aBehind || bBehind) {
+      var hw = this.width * 0.5;
+      var hh = this.height * 0.5;
+      var panX = this.cam.panX;
+      var panY = this.cam.panY;
+      var focal = this.cam.focal;
+      var scale = this.cam.scale;
+      var pNear = focal / NEAR_PLANE;
+
+      var behind = aBehind ? ps : pt;
+      var front = aBehind ? pt : ps;
+      var denom = front.relZ - behind.relZ;
+      if (Math.abs(denom) < 1e-6) return null;
+      var t = (NEAR_PLANE - behind.relZ) / denom;
+      var clipX = behind.cx3d + (front.cx3d - behind.cx3d) * t;
+      var clipY = behind.cy3d + (front.cy3d - behind.cy3d) * t;
+      var csx = hw + panX + clipX * pNear * scale;
+      var csy = hh + panY + clipY * pNear * scale;
+
+      if (aBehind) {
+        sx0 = csx;
+        sy0 = csy;
+      } else {
+        sx1 = csx;
+        sy1 = csy;
+      }
+      clipped = true;
+    }
+
+    if (!isFinite(sx0) || !isFinite(sy0) || !isFinite(sx1) || !isFinite(sy1)) {
+      return null;
+    }
+    return { sx0: sx0, sy0: sy0, sx1: sx1, sy1: sy1, clipped: clipped };
   };
 
   ObservatoryGraph.prototype._recomputeCentroid = function (list) {
@@ -600,6 +670,7 @@
     var panY = this.cam.panY;
     var scale = this.cam.scale;
     var focal = this.cam.focal;
+    var zOffEff = (this.cam.zOffset || 0) * b;
     var cosY = Math.cos(this.cam.yaw);
     var sinY = Math.sin(this.cam.yaw);
     var cosP = Math.cos(this.cam.pitch);
@@ -625,41 +696,73 @@
       var z2 = 0;
       var x1 = px;
       var y2 = pz;
+      var relZ = focal;
+      var behindCamera = false;
+      var nearFade = 1;
 
       if (b > 0.0001) {
         var rx1 = px * cosY - pz * sinY;
         var rz1 = px * sinY + pz * cosY;
         var ry2 = py * cosP - rz1 * sinP;
         var rz2 = py * sinP + rz1 * cosP;
-        var persp3 = focal / Math.max(220, focal + rz2);
-        var sx3 = hw + panX + rx1 * persp3 * scale;
-        var sy3 = hh + panY + ry2 * persp3 * scale;
+        var relZ3 = (focal + rz2) - zOffEff;
 
-        if (b >= 0.9999) {
-          sx = sx3;
-          sy = sy3;
-          persp = persp3;
-          z2 = rz2;
-          x1 = rx1;
-          y2 = ry2;
+        if (relZ3 <= NEAR_PLANE) {
+          behindCamera = true;
+          relZ = relZ3;
+          var pClip = focal / NEAR_PLANE;
+          persp = b >= 0.9999 ? pClip : (1 + (pClip - 1) * b);
+          x1 = b >= 0.9999 ? rx1 : (px + (rx1 - px) * b);
+          y2 = b >= 0.9999 ? ry2 : (pz + (ry2 - pz) * b);
+          z2 = b >= 0.9999 ? rz2 : (rz2 * b);
+          sx = hw + panX + x1 * persp * scale;
+          sy = hh + panY + y2 * persp * scale;
+          nearFade = 0;
         } else {
-          sx = sx2 + (sx3 - sx2) * b;
-          sy = sy2 + (sy3 - sy2) * b;
-          persp = 1 + (persp3 - 1) * b;
-          z2 = rz2 * b;
-          x1 = px + (rx1 - px) * b;
-          y2 = pz + (ry2 - pz) * b;
+          var persp3 = focal / relZ3;
+          var sx3 = hw + panX + rx1 * persp3 * scale;
+          var sy3 = hh + panY + ry2 * persp3 * scale;
+
+          if (b >= 0.9999) {
+            sx = sx3;
+            sy = sy3;
+            persp = persp3;
+            z2 = rz2;
+            x1 = rx1;
+            y2 = ry2;
+            relZ = relZ3;
+          } else {
+            sx = sx2 + (sx3 - sx2) * b;
+            sy = sy2 + (sy3 - sy2) * b;
+            persp = 1 + (persp3 - 1) * b;
+            z2 = rz2 * b;
+            x1 = px + (rx1 - px) * b;
+            y2 = pz + (ry2 - pz) * b;
+            relZ = focal + (relZ3 - focal) * b;
+          }
+
+          if (relZ < NEAR_FADE_END) {
+            var rawFade = clamp((relZ - NEAR_PLANE) / (NEAR_FADE_END - NEAR_PLANE), 0, 1);
+            nearFade = 1 + (rawFade - 1) * b;
+          }
         }
       }
 
-      if (z2 < minZ) minZ = z2;
-      if (z2 > maxZ) maxZ = z2;
+      if (!behindCamera) {
+        if (z2 < minZ) minZ = z2;
+        if (z2 > maxZ) maxZ = z2;
+      }
 
       var rec = {
         node: node,
         x1: x1,
         y2: y2,
         z2: z2,
+        cx3d: x1,
+        cy3d: y2,
+        relZ: relZ,
+        behindCamera: behindCamera,
+        nearFade: nearFade,
         persp: persp,
         sx: sx,
         sy: sy,
@@ -670,18 +773,20 @@
       projById.set(node.id, rec);
     }
 
-    var span = Math.max(maxZ - minZ, this.ringRadius * 1.4, 200);
+    var span = (minZ <= maxZ)
+      ? Math.max(maxZ - minZ, this.ringRadius * 1.4, 200)
+      : Math.max(this.ringRadius * 1.4, 200);
     var scaleFactor = clamp(scale, 0.42, 1.35);
     for (var j = 0; j < nLen; j++) {
       var p = projList[j];
-      if (b > 0.0001) {
+      if (b > 0.0001 && !p.behindCamera) {
         var normZ = clamp((p.z2 - minZ) / span, 0, 1);
         var fog3d = 1 - normZ * 0.66; // 1.0 closest front -> 0.34 farthest back
         p.fog = 1 + (fog3d - 1) * b;
       } else {
-        p.fog = 1;
+        p.fog = p.behindCamera ? 0 : 1;
       }
-      p.rScreen = Math.max(2.1, p.node.radius * scaleFactor * p.persp);
+      p.rScreen = clamp(p.node.radius * scaleFactor * p.persp, 2.1, 88);
     }
 
     // Painter's algorithm: farthest back (largest z2) first -> closest front (smallest z2) last
@@ -1006,13 +1111,33 @@
     if (this.cb.onZoomChange) this.cb.onZoomChange(this.cam.scale);
   };
 
+  ObservatoryGraph.prototype._emitDepth = function () {
+    if (!this.cb.onDepthChange) return;
+    var rounded = Math.round(this.cam.zOffset || 0);
+    if (rounded === 0) rounded = 0;
+    if (this._lastEmittedZ === rounded) return;
+    this._lastEmittedZ = rounded;
+    this.cb.onDepthChange(rounded);
+  };
+
   /* ---- Public Controls API ---- */
+  ObservatoryGraph.prototype.setZOffset = function (z) {
+    var val = Number(z);
+    if (isNaN(val)) return;
+    this.dollyVel = 0;
+    this.cam.zOffset = clamp(val, Z_OFFSET_MIN, Z_OFFSET_MAX);
+    if (this.camAnim) this.camAnim.tzOffset = this.cam.zOffset;
+    this._emitDepth();
+    this.render();
+  };
+
   ObservatoryGraph.prototype.setProjection = function (mode) {
     var next = String(mode || "").toLowerCase() === "2d" ? "2d" : "3d";
     var targetBlend = next === "3d" ? 1 : 0;
     this.options.projection = next;
     this.orbitVel.yaw = 0;
     this.orbitVel.pitch = 0;
+    this.dollyVel = 0;
 
     if (this.reducedMotion) {
       this.projBlend = targetBlend;
@@ -1057,6 +1182,7 @@
   ObservatoryGraph.prototype.resetCamera = function () {
     this.orbitVel.yaw = 0;
     this.orbitVel.pitch = 0;
+    this.dollyVel = 0;
     this._recomputeCentroid(this.visibleNodes);
     var targetYaw = this.options.projection === "3d" ? DEFAULT_YAW : this.cam.yaw;
     var targetPitch = this.options.projection === "3d" ? DEFAULT_PITCH : this.cam.pitch;
@@ -1074,7 +1200,8 @@
       pitch: targetPitch,
       panX: 0,
       panY: 0,
-      scale: targetScale
+      scale: targetScale,
+      zOffset: 0
     });
   };
 
@@ -1253,15 +1380,19 @@
     var nextPanX = target.panX !== undefined ? target.panX : this.cam.panX;
     var nextPanY = target.panY !== undefined ? target.panY : this.cam.panY;
     var nextScale = target.scale !== undefined ? clamp(target.scale, 0.14, 4.5) : this.cam.scale;
+    var nextZOffset = target.zOffset !== undefined ? clamp(target.zOffset, Z_OFFSET_MIN, Z_OFFSET_MAX) : this.cam.zOffset;
 
-    if (this.reducedMotion) {
+    if (this.reducedMotion || typeof requestAnimationFrame !== "function") {
       this.cam.yaw = nextYaw;
       this.cam.pitch = nextPitch;
       this.cam.panX = nextPanX;
       this.cam.panY = nextPanY;
       this.cam.scale = nextScale;
+      this.cam.zOffset = nextZOffset;
+      this.dollyVel = 0;
       this.camAnim = null;
       this._emitZoom();
+      this._emitDepth();
       this.render();
       return;
     }
@@ -1272,11 +1403,13 @@
       spanX: this.cam.panX,
       spanY: this.cam.panY,
       sscale: this.cam.scale,
+      szOffset: this.cam.zOffset,
       tyaw: nextYaw,
       tpitch: nextPitch,
       tpanX: nextPanX,
       tpanY: nextPanY,
       tscale: nextScale,
+      tzOffset: nextZOffset,
       start: nowMs(),
       duration: 340
     };
@@ -1379,12 +1512,16 @@
       this._recomputeCentroid(list);
     }
     var target = this._computeFitTarget(list);
+    target.zOffset = 0;
+    this.dollyVel = 0;
     if (animate === false) {
       this.cam.panX = target.panX;
       this.cam.panY = target.panY;
       this.cam.scale = target.scale;
+      this.cam.zOffset = 0;
       this.camAnim = null;
       this._emitZoom();
+      this._emitDepth();
       this.render();
     } else {
       this._animateCamera(target);
@@ -1425,10 +1562,12 @@
     });
     var ux = px + (p3.x1 * p3.persp - px) * b;
     var uy = pz + (p3.y2 * p3.persp - pz) * b;
+    this.dollyVel = 0;
     this._animateCamera({
       panX: -ux * targetScale,
       panY: -uy * targetScale,
-      scale: targetScale
+      scale: targetScale,
+      zOffset: 0
     });
   };
 
@@ -1614,7 +1753,9 @@
       this.cam.panX = this.camAnim.spanX + (this.camAnim.tpanX - this.camAnim.spanX) * ease;
       this.cam.panY = this.camAnim.spanY + (this.camAnim.tpanY - this.camAnim.spanY) * ease;
       this.cam.scale = this.camAnim.sscale + (this.camAnim.tscale - this.camAnim.sscale) * ease;
+      this.cam.zOffset = this.camAnim.szOffset + (this.camAnim.tzOffset - this.camAnim.szOffset) * ease;
       this._emitZoom();
+      this._emitDepth();
       if (p >= 1) this.camAnim = null;
       else keepGoing = true;
     }
@@ -1629,6 +1770,18 @@
       } else {
         this.orbitVel.yaw = 0;
         this.orbitVel.pitch = 0;
+      }
+      if (Math.abs(this.dollyVel) > 0.25) {
+        this.cam.zOffset = clamp(this.cam.zOffset + this.dollyVel, Z_OFFSET_MIN, Z_OFFSET_MAX);
+        if (this.cam.zOffset === Z_OFFSET_MIN || this.cam.zOffset === Z_OFFSET_MAX) {
+          this.dollyVel = 0;
+        } else {
+          this.dollyVel *= 0.88;
+        }
+        this._emitDepth();
+        keepGoing = true;
+      } else {
+        this.dollyVel = 0;
       }
       if (this.options.autoOrbit && !this.camAnim) {
         this.cam.yaw += dt * 0.14;
@@ -1659,6 +1812,7 @@
     // _projList is sorted back-to-front (largest z2 -> smallest z2); iterate reverse for frontmost first
     for (var i = proj.length - 1; i >= 0; i--) {
       var p = proj[i];
+      if (p.behindCamera) continue;
       var hitR = Math.max(p.rScreen + 5, 9);
       var dx = sx - p.sx;
       var dy = sy - p.sy;
@@ -1679,15 +1833,17 @@
       var ps = this._projById.get(e.source.id);
       var pt = this._projById.get(e.target.id);
       if (!ps || !pt) continue;
-      var mx = (ps.sx + pt.sx) * 0.5;
-      var my = (ps.sy + pt.sy) * 0.5;
-      var dx = pt.sx - ps.sx;
-      var dy = pt.sy - ps.sy;
+      var seg = this._projectClippedSegment(ps, pt);
+      if (!seg) continue;
+      var mx = (seg.sx0 + seg.sx1) * 0.5;
+      var my = (seg.sy0 + seg.sy1) * 0.5;
+      var dx = seg.sx1 - seg.sx0;
+      var dy = seg.sy1 - seg.sy0;
       var len = Math.hypot(dx, dy) || 1;
       var offset = Math.min(28, len * 0.14) * e.curveDir;
       var cx = mx - (dy / len) * offset;
       var cy = my + (dx / len) * offset;
-      var d2 = distToQuadCurveSq(sx, sy, ps.sx, ps.sy, cx, cy, pt.sx, pt.sy);
+      var d2 = distToQuadCurveSq(sx, sy, seg.sx0, seg.sy0, cx, cy, seg.sx1, seg.sy1);
       if (d2 < bestD2) {
         bestD2 = d2;
         best = e;
@@ -1713,13 +1869,15 @@
     var focal = this.cam.focal;
     var u = (sx - this.width * 0.5 - this.cam.panX) / this.cam.scale;
     var v = (sy - this.height * 0.5 - this.cam.panY) / this.cam.scale;
+    var zOff = (this.cam.zOffset || 0) * this.projBlend;
     var denom = v * cosP + focal * sinP;
 
     if (Math.abs(denom) > 120 && this.projBlend > 0.85) {
-      var z1 = (focal * py * cosP - v * (focal + py * sinP)) / denom;
+      var z1 = (focal * py * cosP - v * (focal + py * sinP - zOff)) / denom;
       var z2 = py * sinP + z1 * cosP;
-      if (focal + z2 >= 260) {
-        var persp = focal / (focal + z2);
+      var relZ = focal + z2 - zOff;
+      if (relZ >= Math.max(NEAR_PLANE + 20, 120)) {
+        var persp = focal / relZ;
         var x1 = u / persp;
         var wx = x1 * cosY + z1 * sinY;
         var wz = -x1 * sinY + z1 * cosY;
@@ -1765,11 +1923,18 @@
     this.camAnim = null;
     this.orbitVel.yaw = 0;
     this.orbitVel.pitch = 0;
+    this.dollyVel = 0;
 
     if (node) {
       this.pointer.mode = "node";
       node.fx = node.x;
       node.fz = node.z;
+    } else if (this.options.projection === "3d" && evt.button === 2) {
+      this.pointer.mode = "dolly";
+      if (this.options.autoOrbit) {
+        this.options.autoOrbit = false;
+        this._emitAutoOrbitState();
+      }
     } else if (this.options.projection === "3d" && evt.button === 0 && !evt.shiftKey) {
       this.pointer.mode = "orbit";
       if (this.options.autoOrbit) {
@@ -1799,6 +1964,16 @@
           this.alpha = Math.max(this.alpha, 0.16);
           this._ensureLoop();
         }
+      } else if (this.pointer.mode === "dolly") {
+        var dZ = -dy * 4.4;
+        this.cam.zOffset = clamp(this.cam.zOffset + dZ, Z_OFFSET_MIN, Z_OFFSET_MAX);
+        this.cam.panX += dx * 0.45;
+        if (!this.reducedMotion) {
+          this.dollyVel = dZ * 0.55;
+        } else {
+          this.dollyVel = 0;
+        }
+        this._emitDepth();
       } else if (this.pointer.mode === "orbit") {
         var dYaw = dx * 0.0065;
         var dPitch = dy * 0.0055;
@@ -1852,8 +2027,9 @@
       node.fz = null;
     }
 
-    if (mode === "orbit" && !this.reducedMotion &&
-      (Math.abs(this.orbitVel.yaw) > 0.0005 || Math.abs(this.orbitVel.pitch) > 0.0005)) {
+    if ((mode === "orbit" && !this.reducedMotion &&
+      (Math.abs(this.orbitVel.yaw) > 0.0005 || Math.abs(this.orbitVel.pitch) > 0.0005)) ||
+      (mode === "dolly" && !this.reducedMotion && Math.abs(this.dollyVel) > 0.25)) {
       this._ensureLoop();
     }
 
@@ -1925,7 +2101,7 @@
         var ang = (k / segs) * Math.PI * 2;
         var pt = this.projectPoint(Math.cos(ang) * r, py, Math.sin(ang) * r);
         pts[k] = pt;
-        if (!rightPt || pt.sx > rightPt.sx) rightPt = pt;
+        if (!pt.behindCamera && (!rightPt || pt.sx > rightPt.sx)) rightPt = pt;
       }
       ringEntries.push({
         label: st.label,
@@ -1946,20 +2122,43 @@
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
 
+    var ringsDrawn = 0;
     for (var ri = 0; ri < ringEntries.length; ri++) {
       var re = ringEntries[ri];
       var ringAlpha = this.projBlend * (re.active ? 1 : 0.55);
       ctx.globalAlpha = ringAlpha;
       ctx.beginPath();
+      var drewAnySeg = false;
+      var inPath = false;
       for (var pi = 0; pi < re.pts.length; pi++) {
-        if (pi === 0) ctx.moveTo(re.pts[pi].sx, re.pts[pi].sy);
-        else ctx.lineTo(re.pts[pi].sx, re.pts[pi].sy);
+        var pa = re.pts[pi];
+        var pb = re.pts[(pi + 1) % re.pts.length];
+        var seg = this._projectClippedSegment(pa, pb);
+        if (!seg) {
+          inPath = false;
+          continue;
+        }
+        if (!inPath || seg.clipped) {
+          ctx.moveTo(seg.sx0, seg.sy0);
+        }
+        ctx.lineTo(seg.sx1, seg.sy1);
+        inPath = !pb.behindCamera;
+        drewAnySeg = true;
       }
-      ctx.closePath();
+      if (!drewAnySeg) continue;
       ctx.strokeStyle = c.ringStroke;
       ctx.stroke();
+      ringsDrawn++;
 
-      if (re.rightPt && this.width > 520) {
+      if (
+        re.rightPt &&
+        !re.rightPt.behindCamera &&
+        this.width > 520 &&
+        re.rightPt.sx > -40 &&
+        re.rightPt.sx < this.width + 40 &&
+        re.rightPt.sy > -40 &&
+        re.rightPt.sy < this.height + 40
+      ) {
         ctx.setLineDash([]);
         ctx.fillStyle = c.ringLabel;
         ctx.globalAlpha = ringAlpha * 0.92;
@@ -1968,7 +2167,7 @@
       }
     }
     ctx.restore();
-    return ringEntries.length;
+    return ringsDrawn;
   };
 
   /* ---- Rendering ---- */
@@ -2040,23 +2239,28 @@
       return 1;
     }
 
-    // 5. Sort edges back-to-front (painter's algorithm)
+    // 5. Sort edges back-to-front (painter's algorithm) with true 3D near-plane clipping
     var edgeRecords = [];
     for (var ei = 0; ei < this.visibleEdges.length; ei++) {
       var e = this.visibleEdges[ei];
       var ps = projById.get(e.source.id);
       var pt = projById.get(e.target.id);
       if (!ps || !pt) continue;
+      var seg = this._projectClippedSegment(ps, pt);
+      if (!seg) continue;
       if (
-        (ps.sx < -90 && pt.sx < -90) || (ps.sx > w + 90 && pt.sx > w + 90) ||
-        (ps.sy < -90 && pt.sy < -90) || (ps.sy > h + 90 && pt.sy > h + 90)
+        (seg.sx0 < -90 && seg.sx1 < -90) || (seg.sx0 > w + 90 && seg.sx1 > w + 90) ||
+        (seg.sy0 < -90 && seg.sy1 < -90) || (seg.sy0 > h + 90 && seg.sy1 > h + 90)
       ) continue;
+      var effFogS = ps.behindCamera ? 1 : ps.fog;
+      var effFogT = pt.behindCamera ? 1 : pt.fog;
       edgeRecords.push({
         edge: e,
         ps: ps,
         pt: pt,
+        seg: seg,
         avgZ: (ps.z2 + pt.z2) * 0.5,
-        avgFog: (ps.fog + pt.fog) * 0.5
+        avgFog: (effFogS + effFogT) * 0.5
       });
     }
     edgeRecords.sort(function (a, bRec) { return bRec.avgZ - a.avgZ; });
@@ -2067,7 +2271,7 @@
       var wr = edgeRecords[wi];
       var we = wr.edge;
       if (we.type === "semantic") continue;
-      var wps = wr.ps;
+      var wseg = wr.seg;
       var wpt = wr.pt;
 
       var isActive = false;
@@ -2088,20 +2292,24 @@
         edgeOpacity = (sMatch && tMatch) ? wr.avgFog : (sMatch || tMatch ? 0.38 * wr.avgFog : 0.10);
       }
 
+      if (wseg.clipped && !focusId && !hasSearch && !hasFilter) {
+        edgeOpacity = Math.max(edgeOpacity, 0.55);
+      }
+
       ctx.beginPath();
-      ctx.moveTo(wps.sx, wps.sy);
-      ctx.lineTo(wpt.sx, wpt.sy);
+      ctx.moveTo(wseg.sx0, wseg.sy0);
+      ctx.lineTo(wseg.sx1, wseg.sy1);
       ctx.strokeStyle = isActive ? c.edgeActive : c.edgeBase;
       ctx.globalAlpha = clamp(edgeOpacity, 0, 1);
-      ctx.lineWidth = isActive ? 1.45 : (0.85 * clamp(wr.avgFog + 0.25, 0.65, 1.0));
+      ctx.lineWidth = isActive ? 1.45 : (wseg.clipped ? 1.15 : (0.85 * clamp(wr.avgFog + 0.25, 0.65, 1.0)));
       ctx.stroke();
       edgesDrawn++;
 
-      if (isActive || (this.cam.scale > 1.38 && isDepthFocus)) {
-        var ang = Math.atan2(wpt.sy - wps.sy, wpt.sx - wps.sx);
+      if (!wpt.behindCamera && (isActive || (this.cam.scale > 1.38 && isDepthFocus))) {
+        var ang = Math.atan2(wseg.sy1 - wseg.sy0, wseg.sx1 - wseg.sx0);
         var tr = wpt.rScreen + 3.5;
-        var ax = wpt.sx - Math.cos(ang) * tr;
-        var ay = wpt.sy - Math.sin(ang) * tr;
+        var ax = wseg.sx1 - Math.cos(ang) * tr;
+        var ay = wseg.sy1 - Math.sin(ang) * tr;
         var aLen = isActive ? 6 : 4.5;
         ctx.beginPath();
         ctx.moveTo(ax, ay);
@@ -2119,12 +2327,11 @@
       var br = edgeRecords[bi];
       var be = br.edge;
       if (be.type !== "semantic") continue;
-      var bps = br.ps;
-      var bpt = br.pt;
-      var mx = (bps.sx + bpt.sx) * 0.5;
-      var my = (bps.sy + bpt.sy) * 0.5;
-      var dx = bpt.sx - bps.sx;
-      var dy = bpt.sy - bps.sy;
+      var bseg = br.seg;
+      var mx = (bseg.sx0 + bseg.sx1) * 0.5;
+      var my = (bseg.sy0 + bseg.sy1) * 0.5;
+      var dx = bseg.sx1 - bseg.sx0;
+      var dy = bseg.sy1 - bseg.sy0;
       var len = Math.hypot(dx, dy) || 1;
       var offset = Math.min(34, len * 0.16) * be.curveDir;
       var cxCurve = mx - (dy / len) * offset;
@@ -2143,35 +2350,49 @@
         bAlpha = bothBMatch ? 0.92 : 0.14 * br.avgFog;
       } else if (hasFilter) bAlpha = 0.22 * br.avgFog;
 
+      if (bseg.clipped && !focusId && !hasSearch && !hasFilter) {
+        bAlpha = Math.max(bAlpha, 0.65);
+      }
+
       ctx.beginPath();
-      ctx.moveTo(bps.sx, bps.sy);
-      ctx.quadraticCurveTo(cxCurve, cyCurve, bpt.sx, bpt.sy);
+      ctx.moveTo(bseg.sx0, bseg.sy0);
+      ctx.quadraticCurveTo(cxCurve, cyCurve, bseg.sx1, bseg.sy1);
       ctx.strokeStyle = bBright ? c.bridgeActive : c.bridgeBase;
       ctx.globalAlpha = clamp(bAlpha, 0, 1);
-      ctx.lineWidth = bBright ? 1.85 : 1.15;
+      ctx.lineWidth = bBright ? 1.85 : (bseg.clipped ? 1.45 : 1.15);
       ctx.stroke();
       edgesDrawn++;
     }
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
 
-    // 6. Nodes back-to-front with perspective scaling & depth-of-field fog
+    // 6. Nodes back-to-front with perspective scaling, depth-of-field fog & near-camera fade
     var nodesDrawn = 0;
     for (var ni = 0; ni < projList.length; ni++) {
       var rec = projList[ni];
+      if (rec.behindCamera) continue;
+      if (!isFinite(rec.sx) || !isFinite(rec.sy)) continue;
       var node = rec.node;
-      if (rec.sx < -50 || rec.sx > w + 50 || rec.sy < -50 || rec.sy > h + 50) continue;
-
       var r = rec.rScreen;
+      var cullMargin = Math.max(50, r + 14);
+      if (rec.sx < -cullMargin || rec.sx > w + cullMargin || rec.sy < -cullMargin || rec.sy > h + cullMargin) continue;
+
       var col = this.getNodeColor(node);
       var isSel = node.id === this.selectedId;
       var isHov = node.id === focusId;
       var isEgo = node.id === this.egoCenterId;
       var matchInfo = this.searchMatches.get(node.id);
       var focusAlpha = nodeFocusAlpha(node);
-      var alpha = (isSel || isHov || isEgo || matchInfo)
+      var isApproaching = (this.projBlend > 0.05 && rec.relZ < 650 && !rec.behindCamera);
+      var closeBoost = isApproaching
+        ? clamp((650 - rec.relZ) / (650 - NEAR_FADE_END), 0, 1) * this.projBlend
+        : 0;
+      var effFog = isApproaching ? Math.max(rec.fog, 0.58 + closeBoost * 0.42) : rec.fog;
+      var baseAlpha = (isSel || isHov || isEgo || matchInfo)
         ? focusAlpha
-        : clamp(focusAlpha * rec.fog, 0.10, 1);
+        : clamp(focusAlpha * effFog, 0.10, 1);
+      var alpha = clamp(baseAlpha * rec.nearFade, 0, 1);
+      if (alpha <= 0.005) continue;
 
       if (matchInfo) {
         var rankBoost = clamp(1 - (matchInfo.rank || 0) * 0.05, 0.55, 1);
@@ -2180,15 +2401,15 @@
         ctx.beginPath();
         ctx.arc(rec.sx, rec.sy, ringR, 0, Math.PI * 2);
         ctx.strokeStyle = c.cobalt;
-        ctx.globalAlpha = this.reducedMotion ? 0.72 : (0.28 + (1 - pulse) * 0.55);
+        ctx.globalAlpha = (this.reducedMotion ? 0.72 : (0.28 + (1 - pulse) * 0.55)) * rec.nearFade;
         ctx.lineWidth = this.reducedMotion ? 1.8 : 2;
         ctx.stroke();
       }
 
-      if (isSel || isHov || isEgo || (node.degree >= 6 && alpha > 0.52)) {
-        var haloR = r + (isSel || isHov || isEgo ? 9.5 : 6.0 * rec.persp);
+      if (isSel || isHov || isEgo || (node.degree >= 6 && alpha > 0.52) || (closeBoost > 0.15 && alpha > 0.35)) {
+        var haloR = r + (isSel || isHov || isEgo ? 9.5 : (6.0 + closeBoost * 5.0) * clamp(rec.persp, 0.6, 2.2));
         var hg = ctx.createRadialGradient(rec.sx, rec.sy, r * 0.4, rec.sx, rec.sy, haloR);
-        hg.addColorStop(0, hexToRgba(col, isSel || isHov || isEgo ? 0.38 : (c.isLight ? 0.18 : 0.16)));
+        hg.addColorStop(0, hexToRgba(col, isSel || isHov || isEgo ? 0.38 : (c.isLight ? 0.18 : (0.16 + closeBoost * 0.14))));
         hg.addColorStop(1, hexToRgba(col, 0));
         ctx.globalAlpha = alpha;
         ctx.fillStyle = hg;
@@ -2236,23 +2457,30 @@
 
       var maxTraceLabels = 12;
       var maxDepthLabels = 24;
+      var maxCloseLabels = 10;
       var traceLabelsDrawn = 0;
       var depthLabelsDrawn = 0;
+      var closeLabelsDrawn = 0;
       var overviewLabelsDrawn = 0;
 
       var tier1 = []; // hovered / selected / ego center
       var tier2 = []; // search trace hits
       var tier3 = []; // 1-hop neighbors / depth focus nodes
+      var tierClose = []; // approaching close stars in 3D fly-through
       var tier4 = []; // overview priority hubs (Core/MOC first, then degree)
 
       for (var ci = 0; ci < this.visibleNodes.length; ci++) {
         var cn = this.visibleNodes[ci];
+        var cp = projById.get(cn.id);
+        if (!cp || cp.behindCamera) continue;
         if (cn.id === focusId || cn.id === this.selectedId || cn.id === this.egoCenterId) {
           tier1.push(cn);
         } else if (this.searchMatches.has(cn.id)) {
           tier2.push(cn);
         } else if (isDepthFocus || (focusId && activeNeighbors && activeNeighbors.has(cn.id))) {
           tier3.push(cn);
+        } else if (!isInteractiveFocus && this.projBlend > 0.2 && cp.relZ < 650 && cp.nearFade > 0.12) {
+          tierClose.push(cn);
         } else if (!isInteractiveFocus) {
           tier4.push(cn);
         }
@@ -2269,6 +2497,11 @@
         return (ra !== undefined ? ra : 999) - (rb !== undefined ? rb : 999);
       });
       tier3.sort(function (a, b) { return (b.degree || 0) - (a.degree || 0); });
+      tierClose.sort(function (a, b) {
+        var pa = projById.get(a.id);
+        var pb = projById.get(b.id);
+        return (pa ? pa.relZ : 9999) - (pb ? pb.relZ : 9999);
+      });
       tier4.sort(function (a, b) {
         var aCore = self._tierFloor(a) === 0 ? 1 : 0;
         var bCore = self._tierFloor(b) === 0 ? 1 : 0;
@@ -2276,7 +2509,7 @@
         return (b.degree || 0) - (a.degree || 0);
       });
 
-      var candidates = tier1.concat(tier2, tier3, tier4);
+      var candidates = tier1.concat(tier2, tier3, tierClose, tier4);
 
       ctx.font = '500 11px "Pretendard Variable", "Pretendard", "Apple SD Gothic Neo", "Inter", system-ui, sans-serif';
       ctx.textAlign = "center";
@@ -2285,7 +2518,7 @@
       for (var li = 0; li < candidates.length; li++) {
         var ln = candidates[li];
         var lp = projById.get(ln.id);
-        if (!lp) continue;
+        if (!lp || lp.behindCamera || lp.nearFade < 0.08) continue;
         if (lp.sx < -90 || lp.sx > w + 90 || lp.sy < -40 || lp.sy > h + 40) continue;
 
         var isSingleFocus = (ln.id === focusId || ln.id === this.selectedId);
@@ -2293,6 +2526,7 @@
         var matchMeta = this.searchMatches.get(ln.id);
         var isTraceHit = Boolean(matchMeta);
         var isNeighbor = Boolean(focusId && activeNeighbors && activeNeighbors.has(ln.id));
+        var isCloseStar = Boolean(!isInteractiveFocus && this.projBlend > 0.2 && lp.relZ < 650 && !isSingleFocus && !isEgoLabel);
         var isPriority = isSingleFocus || isEgoLabel || isTraceHit || isDepthFocus;
 
         if (isTraceHit && !isSingleFocus && !isEgoLabel && traceLabelsDrawn >= maxTraceLabels) {
@@ -2301,7 +2535,10 @@
         if (isDepthFocus && !isSingleFocus && !isEgoLabel && !isTraceHit && depthLabelsDrawn >= maxDepthLabels) {
           continue;
         }
-        if (!isInteractiveFocus && !isSingleFocus && !isEgoLabel && overviewLabelsDrawn >= overviewCap) {
+        if (isCloseStar && closeLabelsDrawn >= maxCloseLabels) {
+          continue;
+        }
+        if (!isInteractiveFocus && !isSingleFocus && !isEgoLabel && !isCloseStar && overviewLabelsDrawn >= overviewCap) {
           continue;
         }
 
@@ -2336,12 +2573,13 @@
         labelsDrawn++;
         if (isTraceHit && !isSingleFocus && !isEgoLabel) traceLabelsDrawn++;
         else if (isDepthFocus && !isSingleFocus && !isEgoLabel) depthLabelsDrawn++;
+        else if (isCloseStar) closeLabelsDrawn++;
         else if (!isInteractiveFocus && !isSingleFocus && !isEgoLabel) overviewLabelsDrawn++;
 
         var la = nodeFocusAlpha(ln);
-        var fogAlpha = (isPriority || isNeighbor) ? 1 : clamp(lp.fog + 0.25, 0.55, 0.96);
+        var fogAlpha = (isPriority || isNeighbor || isCloseStar) ? 1 : clamp(lp.fog + 0.25, 0.55, 0.96);
         if (isPriority || isNeighbor) {
-          ctx.globalAlpha = 1;
+          ctx.globalAlpha = clamp(lp.nearFade, 0, 1);
           drawRoundedRect(ctx, lx, ly, lw, lh, 6);
           ctx.fillStyle = isPriority ? c.labelBgPriority : c.labelBg;
           ctx.fill();
@@ -2350,11 +2588,11 @@
           ctx.stroke();
           ctx.fillStyle = c.ink;
         } else {
-          ctx.globalAlpha = clamp(la * fogAlpha, 0, 0.94);
+          ctx.globalAlpha = clamp(la * fogAlpha * lp.nearFade, 0, 0.94);
           drawRoundedRect(ctx, lx, ly, lw, lh, 5);
           ctx.fillStyle = c.labelBg;
           ctx.fill();
-          if (c.isLight) {
+          if (c.isLight || isCloseStar) {
             ctx.lineWidth = 0.8;
             ctx.strokeStyle = c.labelBorder;
             ctx.stroke();

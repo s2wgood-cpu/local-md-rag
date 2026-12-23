@@ -276,12 +276,13 @@
           </div>
 
           <div class="graph-overlay graph-bottom-right">
-            <span class="nav-hint" id="graph-nav-hint">Drag: orbit · Shift+drag: pan</span>
+            <span class="nav-hint" id="graph-nav-hint">L-drag: orbit · R-drag: Z-dive · Shift+drag: pan</span>
             <div class="floating-bar">
               <button type="button" class="pill-btn" id="btn-physics-toggle">Pause physics</button>
               <button type="button" class="pill-btn" id="btn-graph-reheat" title="Re-heat layout">Re-heat</button>
               <button type="button" class="pill-btn" id="btn-graph-fit" title="Fit view (F)">Fit view</button>
               <span class="bar-divider" aria-hidden="true"></span>
+              <span class="z-readout mono" id="z-readout" role="button" tabindex="0" title="3D Camera Z-axis depth (press F to reset)">Z 0</span>
               <button type="button" class="icon-btn icon-btn-sm" id="btn-zoom-out" aria-label="Zoom out">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
                   <path d="M5 12h14"></path>
@@ -535,6 +536,7 @@
         <div class="shortcut-row"><span>Focus global search</span><kbd>⌘K / /</kbd></div>
         <div class="shortcut-row"><span>Switch views</span><kbd>1 – 5</kbd></div>
         <div class="shortcut-row"><span>Toggle 2D / 3D projection</span><kbd>3</kbd></div>
+        <div class="shortcut-row"><span>Fly forward / back along Z-axis (3D)</span><kbd>Right-drag ↑↓</kbd></div>
         <div class="shortcut-row"><span>Pause / resume graph physics</span><kbd>Space</kbd></div>
         <div class="shortcut-row"><span>Reset 3D angle / Fit view</span><kbd>F</kbd></div>
         <div class="shortcut-row"><span>Toggle dark / light theme</span><kbd>T</kbd></div>

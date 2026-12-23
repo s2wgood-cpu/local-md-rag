@@ -91,7 +91,7 @@ PYTHONPATH=src python3 -m local_md_rag.web_ui --vault ./starter-vault --open
 md-rag-ui --vault /path/to/vault --open
 ```
 
-- **외부 의존성 0개 2D / 3D 계층형 심도 그래프(Stratified Depth Graph)**: 4개 홀로그램 계층(`Core/MOC → Projects → Knowledge → Archive`) 위에서 위키링크와 **Semantic Bridges**를 부드러운 3D 궤도 투영, 계층 깊이 조절, `1-hop / 2-hop / All` 드릴다운으로 탐색합니다.
+- **외부 의존성 0개 2D / 3D 계층형 심도 그래프(Stratified Depth Graph)**: 4개 홀로그램 계층(`Core/MOC → Projects → Knowledge → Archive`) 위에서 위키링크와 **Semantic Bridges**를 부드러운 3D 궤도 투영, 우클릭 드래그 Z축 관통 다이브(Right-drag Z-axis fly-through dive, 근평면 클리핑 지원), 계층 깊이 조절, `1-hop / 2-hop / All` 드릴다운으로 탐색합니다.
 - **실시간 검색 하이라이트(Live Search Trace)**: 상단 검색창에 입력하면 일치하는 노드가 그래프 위에서 즉시 강조되며 결과를 순회할 수 있습니다.
 - **정밀 청크 & 토큰 절약 시뮬레이터**: 전체 노트 로딩 대비 `##`/`###` 섹션 청크 주입의 토큰 절감률, 코사인 유사도, 라인 범위를 비교합니다.
 - **프로젝트 Active State 카드 & 안전 아카이브 이동(Demote)**: 작업로그 건수·용량 임계치 게이지와 `## Active State` 요약을 확인하고 오래된 항목을 안전하게 `_prev.md`로 이동합니다.

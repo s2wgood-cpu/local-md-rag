@@ -379,7 +379,11 @@
     }
     var hint = $("graph-nav-hint");
     if (hint) {
-      hint.textContent = next === "3d" ? "Drag: orbit · Shift+drag: pan" : "Drag: pan";
+      hint.textContent = next === "3d" ? "L-drag: orbit · R-drag: Z-dive · Shift+drag: pan" : "Drag: pan · Scroll: zoom";
+    }
+    var zReadout = $("z-readout");
+    if (zReadout) {
+      zReadout.hidden = next !== "3d";
     }
   }
 
@@ -438,6 +442,17 @@
       },
       onZoomChange: function (scale) {
         $("zoom-readout").textContent = Math.round(scale * 100) + "%";
+      },
+      onDepthChange: function (zOffset) {
+        var elZ = $("z-readout");
+        if (!elZ) return;
+        var z = Math.round(zOffset || 0);
+        if (z === 0) {
+          elZ.textContent = "Z 0";
+        } else {
+          elZ.textContent = "Z " + (z > 0 ? "+" : "") + z;
+        }
+        elZ.classList.toggle("is-active", Math.abs(z) >= 10);
       },
       onStatsChange: function (s) {
         $("graph-meta-stats").textContent =
@@ -1546,6 +1561,18 @@
     $("btn-zoom-out").addEventListener("click", function () {
       if (state.graph) state.graph.zoomBy(0.82);
     });
+    var zReadoutEl = $("z-readout");
+    if (zReadoutEl) {
+      zReadoutEl.addEventListener("click", function () {
+        if (state.graph) state.graph.setZOffset(0);
+      });
+      zReadoutEl.addEventListener("keydown", function (e) {
+        if ((e.key === "Enter" || e.key === " ") && state.graph) {
+          e.preventDefault();
+          state.graph.setZOffset(0);
+        }
+      });
+    }
 
     // Search simulator view
     $("sim-search-form").addEventListener("submit", function (evt) {

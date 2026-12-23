@@ -801,6 +801,36 @@ button:disabled {
   font-size: 11px;
 }
 
+.z-readout {
+  min-width: 52px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--elevated);
+  color: var(--ink-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: center;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.z-readout:hover {
+  border-color: var(--ink-faint);
+  color: var(--ink);
+}
+
+.z-readout.is-active {
+  color: var(--cobalt);
+  border-color: rgba(76, 154, 255, 0.38);
+  background: var(--cobalt-soft);
+}
+
+.z-readout.is-active:hover {
+  border-color: var(--cobalt);
+}
+
 /* Physics Popover */
 .physics-popover {
   width: 248px;

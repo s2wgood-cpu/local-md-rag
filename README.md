@@ -84,7 +84,7 @@ Launch a visual, zero-dependency, offline-first observatory over your local vaul
 md-rag-ui --vault /path/to/vault --open
 ```
 
-- **Zero-Dependency 2D / 3D Stratified Depth Graph**: Explore wikilinks alongside **Semantic Bridges** across 4 hologram layers (`Core/MOC → Projects → Knowledge → Archive`) with smooth orbit projection, adjustable layer depth, and interactive `1-hop / 2-hop / All` drill-down.
+- **Zero-Dependency 2D / 3D Stratified Depth Graph**: Explore wikilinks alongside **Semantic Bridges** across 4 hologram layers (`Core/MOC → Projects → Knowledge → Archive`) with smooth orbit projection, right-drag Z-axis fly-through dive (with near-plane clipping), adjustable layer depth, and interactive `1-hop / 2-hop / All` drill-down.
 - **Live Search Trace Lighting**: Type in the global search bar to light up matching notes directly on the graph and step through hits in real time.
 - **Precision Chunk & Token Savings Simulator**: Compare exact `##`/`###` chunk injection against full-note loading, inspect cosine scores, line ranges, and estimated token savings.
 - **Project Active State Cards & Safe Demote**: Monitor rolling worklog entry/size thresholds, review `## Active State` snapshots, and safely demote outdated entries to `_prev.md` archives.
