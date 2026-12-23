@@ -1478,6 +1478,38 @@ def _get_preferred_embed_url(conn: sqlite3.Connection) -> str:
         return ""
 
 
+def _get_category_allowed_paths(conn: sqlite3.Connection, resolved_cat: str) -> Set[str]:
+    """Return distinct rel_paths that have at least one chunk in resolved_cat."""
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT rel_path FROM chunk_embeddings WHERE top_category = ?",
+            (resolved_cat,),
+        ).fetchall()
+        return {config.norm_nfc(str(r[0])).replace("\\", "/").lstrip("/") for r in rows if r and r[0]}
+    except sqlite3.OperationalError:
+        return set()
+
+
+def _get_category_chunk_keys(
+    conn: sqlite3.Connection, resolved_cat: str
+) -> Tuple[Set[Tuple[str, str]], Set[Tuple[str, int]]]:
+    """Return (rel_path, heading) and (rel_path, line_start) sets matching resolved_cat."""
+    headings: Set[Tuple[str, str]] = set()
+    lines: Set[Tuple[str, int]] = set()
+    try:
+        rows = conn.execute(
+            "SELECT rel_path, heading, line_start FROM chunk_embeddings WHERE top_category = ?",
+            (resolved_cat,),
+        ).fetchall()
+        for r in rows:
+            rp = config.norm_nfc(str(r[0])).replace("\\", "/").lstrip("/")
+            headings.add((rp, config.norm_nfc(str(r[1] or ""))))
+            lines.add((rp, int(r[2])))
+    except sqlite3.OperationalError:
+        pass
+    return headings, lines
+
+
 def _compact_chunk_snippet(text: str, max_len: int = 180) -> str:
     clean = re.sub(r"\s+", " ", str(text or "")).strip()
     if len(clean) <= max_len:
@@ -1554,21 +1586,37 @@ def search_vault(
     results: List[Dict[str, Any]] = []
 
     try:
-        fts_fetch_limit = max(safe_limit * 3, 24) if (chunks or (category_only and resolved_cat)) else safe_limit
-        fts_results = _score_and_rank_rows(
-            conn,
-            plan,
-            resolved_vault,
-            limit=fts_fetch_limit,
-            active_only=active_only,
-            folder_prefix=folder_clean,
-            allowed_paths=allowed_set,
-        )
+        effective_allowed: Optional[Set[str]] = allowed_set
+        cat_empty = False
+        if category_only and resolved_cat:
+            cat_paths = _get_category_allowed_paths(conn, resolved_cat)
+            effective_allowed = cat_paths if allowed_set is None else (allowed_set & cat_paths)
+            if not effective_allowed:
+                cat_empty = True
 
-        has_sem = sem.has_chunk_embeddings(conn) if semantic_allowed else False
+        fts_fetch_limit = max(safe_limit * 3, 24) if (chunks or (category_only and resolved_cat)) else safe_limit
+        if cat_empty:
+            fts_results = []
+            results = []
+            mode = "chunks_fts_fallback" if chunks else "docs"
+            semantic_status = "disabled" if not semantic_allowed else "category_empty"
+        else:
+            fts_results = _score_and_rank_rows(
+                conn,
+                plan,
+                resolved_vault,
+                limit=fts_fetch_limit,
+                active_only=active_only,
+                folder_prefix=folder_clean,
+                allowed_paths=effective_allowed,
+            )
+
+        has_sem = (not cat_empty) and (sem.has_chunk_embeddings(conn) if semantic_allowed else False)
         can_query_embed = semantic_allowed and has_sem and bool(configured_urls)
 
-        if chunks:
+        if cat_empty:
+            pass
+        elif chunks:
             fts_rank_map = {str(it["rel_path"]): idx for idx, it in enumerate(fts_results)}
             used_hybrid_chunks = False
             if can_query_embed:
@@ -1587,7 +1635,7 @@ def search_vault(
                         limit=max(safe_limit * 3, 24),
                         active_only=active_only,
                         folder_prefix=folder_clean,
-                        allowed_paths=allowed_set,
+                        allowed_paths=effective_allowed,
                         archive_intent=plan["is_archival_query"],
                         category=resolved_cat,
                         category_only=category_only,
@@ -1640,14 +1688,38 @@ def search_vault(
                 semantic_status = f"fallback:{reason}"
 
             if not used_hybrid_chunks:
-                fb_chunks = sem.extract_fts_chunks(
-                    resolved_vault,
-                    fts_results,
-                    plan["highlight_terms"],
-                    limit=safe_limit,
-                )
-                for ch in fb_chunks:
-                    ch["line_range"] = f"L{ch['line_start']}-L{ch['line_end']}"
+                if category_only and resolved_cat:
+                    allowed_headings, allowed_lines = _get_category_chunk_keys(conn, resolved_cat)
+                    raw_fb = sem.extract_fts_chunks(
+                        resolved_vault,
+                        fts_results,
+                        plan["highlight_terms"],
+                        limit=max(safe_limit * 6, 48),
+                    )
+                    fb_chunks: List[Dict[str, Any]] = []
+                    for ch in raw_fb:
+                        rp = config.norm_nfc(str(ch.get("rel_path") or "")).replace("\\", "/").lstrip("/")
+                        hd = config.norm_nfc(str(ch.get("heading") or ""))
+                        ls = int(ch.get("line_start") or 0)
+                        if (
+                            effective_allowed is not None
+                            and rp in effective_allowed
+                            and ((rp, hd) in allowed_headings or (rp, ls) in allowed_lines)
+                        ):
+                            ch["top_category"] = resolved_cat
+                            ch["line_range"] = f"L{ch['line_start']}-L{ch['line_end']}"
+                            fb_chunks.append(ch)
+                            if len(fb_chunks) >= safe_limit:
+                                break
+                else:
+                    fb_chunks = sem.extract_fts_chunks(
+                        resolved_vault,
+                        fts_results,
+                        plan["highlight_terms"],
+                        limit=safe_limit,
+                    )
+                    for ch in fb_chunks:
+                        ch["line_range"] = f"L{ch['line_start']}-L{ch['line_end']}"
                 results = fb_chunks
                 mode = "chunks_fts_fallback"
         else:
@@ -1692,7 +1764,7 @@ def search_vault(
                         limit=max(safe_limit * 4, 32),
                         active_only=active_only,
                         folder_prefix=folder_clean,
-                        allowed_paths=allowed_set,
+                        allowed_paths=effective_allowed,
                         archive_intent=plan["is_archival_query"],
                         category=resolved_cat,
                         category_only=category_only,

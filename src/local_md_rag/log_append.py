@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Collection, Dict, List, Optional, Sequence, Tuple
 
 from . import config
 from .locking import file_lock
@@ -53,6 +55,80 @@ def _lock_path_for(target: Path) -> Path:
     return target.parent / f".{target.name}.lock"
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text with LF-only line endings (temp file + fsync + replace)."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_name = f.name
+            f.write(normalized)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, str(path))
+        tmp_name = None
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _validate_path_in_vault(
+    path: Path,
+    vault_dir: Path,
+    private_dirs: Collection[str],
+) -> Path:
+    """Ensure path resolves strictly inside vault_dir and outside excluded private_dirs."""
+    vault_root = vault_dir.resolve()
+    expanded = path.expanduser()
+    resolved = expanded.resolve()
+    try:
+        rel_resolved = resolved.relative_to(vault_root)
+    except ValueError as exc:
+        raise ValueError(f"Target path escapes vault boundary: {path}") from exc
+
+    rel_parts = [config.norm_nfc(p) for p in rel_resolved.parts]
+    if config.is_excluded_parts(rel_parts, private_dirs=private_dirs):
+        raise ValueError(f"Target path is inside excluded private directory: {path}")
+
+    lex_path = Path(os.path.abspath(str(expanded)))
+    for base in (vault_root, Path(os.path.abspath(str(vault_dir.expanduser())))):
+        try:
+            lex_rel = lex_path.relative_to(base)
+        except ValueError:
+            continue
+        lex_parts = [config.norm_nfc(p) for p in lex_rel.parts]
+        if config.is_excluded_parts(lex_parts, private_dirs=private_dirs):
+            raise ValueError(f"Target path is inside excluded private directory: {path}")
+        break
+
+    return resolved
+
+
+def _reject_unsafe_slug(slug: str) -> None:
+    if not slug or not slug.strip():
+        raise ValueError("Project slug must not be empty.")
+    if (
+        "/" in slug
+        or "\\" in slug
+        or ".." in slug
+        or (os.altsep and os.altsep in slug)
+        or slug.strip().startswith("~")
+    ):
+        raise ValueError(f"Invalid project slug (path separators or '..' not allowed): {slug}")
+
+
 def strip_links_for_char_count(text: str) -> str:
     """Exclude Markdown URLs, wiki-link paths, and bare URLs when counting pure chars."""
     s = re.sub(
@@ -87,12 +163,15 @@ def init_project_log(
     title: Optional[str] = None,
 ) -> Path:
     """Bootstrap a new project master worklog with frontmatter, Active State, and LOG_TOP."""
+    _reject_unsafe_slug(project)
     resolved_vault = config.resolve_vault_dir(vault_dir)
+    private_dirs = config.get_private_dirs(vault_dir=resolved_vault)
     wl_root, proj_dir, arch_dir = config.resolve_worklog_subdirs(resolved_vault, worklog_dir)
-    proj_dir.mkdir(parents=True, exist_ok=True)
     slug = _sanitize_project_name(project)
-    master = proj_dir / f"{slug}.md"
-    lock_path = proj_dir / f".{slug}.lock"
+    _reject_unsafe_slug(slug)
+    master = _validate_path_in_vault(proj_dir / f"{slug}.md", resolved_vault, private_dirs)
+    master.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = _lock_path_for(master)
     with file_lock(lock_path):
         if master.exists():
             return master
@@ -119,7 +198,7 @@ def init_project_log(
             "---\n"
             f"> **Parent**: [[{rel_index}]] | [[{rel_arch}]]\n"
         )
-        master.write_text(txt, encoding="utf-8")
+        _atomic_write_text(master, txt)
     return master
 
 
@@ -129,18 +208,38 @@ def resolve_master(
     vault_dir: Optional[Path] = None,
     worklog_dir: Optional[Path] = None,
 ) -> Path:
-    """Resolve a project worklog path by exact file path, slug, or unique substring."""
-    p = Path(target).expanduser()
-    if p.exists() and p.is_file():
-        return p
+    """Resolve a project worklog path by exact in-vault file path, slug, or unique substring."""
+    raw_target = str(target or "").strip()
+    if not raw_target:
+        raise ValueError("Worklog target must not be empty.")
     resolved_vault = config.resolve_vault_dir(vault_dir)
+    private_dirs = config.get_private_dirs(vault_dir=resolved_vault)
+
+    p = Path(raw_target).expanduser()
+    is_path_like = (
+        p.is_absolute()
+        or "/" in raw_target
+        or "\\" in raw_target
+        or ".." in p.parts
+        or raw_target.startswith("~")
+    )
+    if is_path_like:
+        candidate = p if p.is_absolute() else (resolved_vault / p)
+        validated = _validate_path_in_vault(candidate, resolved_vault, private_dirs)
+        if validated.exists() and validated.is_file():
+            return validated
+        raise ValueError(f"Target path does not resolve to an existing file in vault: {target}")
+
+    if p.exists() and p.is_file():
+        return _validate_path_in_vault(p, resolved_vault, private_dirs)
+
     _, proj_dir, _ = config.resolve_worklog_subdirs(resolved_vault, worklog_dir)
-    cand = proj_dir / (target if target.endswith(".md") else f"{target}.md")
+    cand = proj_dir / (raw_target if raw_target.endswith(".md") else f"{raw_target}.md")
     if cand.exists() and cand.is_file():
-        return cand
-    matches = sorted(proj_dir.glob(f"*{target}*.md")) if proj_dir.exists() else []
+        return _validate_path_in_vault(cand, resolved_vault, private_dirs)
+    matches = sorted(proj_dir.glob(f"*{raw_target}*.md")) if proj_dir.exists() else []
     if len(matches) == 1:
-        return matches[0]
+        return _validate_path_in_vault(matches[0], resolved_vault, private_dirs)
     available = [m.name for m in sorted(proj_dir.glob("*.md"))] if proj_dir.exists() else []
     raise FileNotFoundError(
         f"Cannot resolve project worklog '{target}' in {proj_dir} "
@@ -174,7 +273,7 @@ def ensure_archive_file(master: Path, arch_dir: Path, wl_name: str, proj_dirname
             "---\n"
             f"> **Parent**: [[{rel_master}]] | [[{rel_index}]]\n"
         )
-        arch.write_text(init_txt, encoding="utf-8")
+        _atomic_write_text(arch, init_txt)
     return arch
 
 
@@ -352,7 +451,7 @@ def ensure_monthly_archive_file(
             "---\n"
             f"> **Parent**: [[{rel_master}]] | [[{rel_prev}]] | [[{rel_index}]]\n"
         )
-        monthly_path.write_text(init_txt, encoding="utf-8")
+        _atomic_write_text(monthly_path, init_txt)
     return monthly_path
 
 
@@ -383,7 +482,7 @@ def _append_blocks_to_monthly_archive(
         payload = "\n\n".join(to_insert)
         mtxt = insert_below_marker_or_top(mtxt, payload, ARCHIVE_TOP_MARKER)
         mtxt = touch_yaml_updated(mtxt, today_iso)
-        monthly_path.write_text(mtxt, encoding="utf-8")
+        _atomic_write_text(monthly_path, mtxt)
         return len(to_insert)
 
 
@@ -573,7 +672,7 @@ def rotate_archive_monthly(
         content = arch.read_text(encoding="utf-8")
         info, new_content = _plan_and_apply(content, write_back=True)
         if new_content is not None:
-            arch.write_text(new_content, encoding="utf-8")
+            _atomic_write_text(arch, new_content)
         return info
 
 
@@ -597,7 +696,7 @@ def _archive_blocks(
         payload = "\n\n".join(blocks_newest_first)
         atxt = insert_below_marker_or_top(atxt, payload, ARCHIVE_TOP_MARKER)
         atxt = touch_yaml_updated(atxt, today_iso)
-        arch.write_text(atxt, encoding="utf-8")
+        _atomic_write_text(arch, atxt)
 
     rotate_archive_monthly(
         arch,
@@ -744,6 +843,7 @@ def append_entry(
         )
 
     resolved_vault = config.resolve_vault_dir(vault_dir)
+    private_dirs = config.get_private_dirs(vault_dir=resolved_vault)
     wl_root, proj_dir, arch_dir = config.resolve_worklog_subdirs(resolved_vault, worklog_dir)
     if init_if_missing:
         try:
@@ -752,6 +852,7 @@ def append_entry(
             master = init_project_log(project, vault_dir=resolved_vault, worklog_dir=wl_root)
     else:
         master = resolve_master(project, vault_dir=resolved_vault, worklog_dir=wl_root)
+    master = _validate_path_in_vault(master, resolved_vault, private_dirs)
 
     now = _now_local()
     ts = timestamp.strip() if timestamp and timestamp.strip() else now.strftime("%Y-%m-%d %H:%M")
@@ -821,7 +922,7 @@ def append_entry(
             target_archive_bytes=target_archive_bytes,
             target_archive_entries=target_archive_entries,
         )
-        master.write_text(new_content, encoding="utf-8")
+        _atomic_write_text(master, new_content)
 
     return {
         "ok": True,
@@ -883,8 +984,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.rotate_archives:
         targets: List[Tuple[Path, Optional[Path]]] = []
         if args.master:
+            private_dirs = config.get_private_dirs(vault_dir=vault_dir)
             cand = Path(args.master).expanduser()
             if cand.exists() and cand.is_file() and cand.stem.endswith(("_prev", "_이전기록")):
+                cand = _validate_path_in_vault(cand, vault_dir, private_dirs)
                 proj_name = re.sub(r"_(?:prev|이전기록)$", "", cand.stem)
                 targets.append((cand, proj_dir / f"{proj_name}.md"))
             else:

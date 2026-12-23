@@ -205,55 +205,99 @@ def handle_request(
     db_path: Path,
 ) -> Optional[Dict[str, Any]]:
     """Handle one JSON-RPC 2.0 request/notification; return None for notifications."""
-    method = msg.get("method")
+    is_notification = "id" not in msg
     msg_id = msg.get("id")
-    params = msg.get("params") or {}
-
-    # Notifications (no id) require no response
-    if method == "notifications/initialized" or msg_id is None:
+    if is_notification:
         return None
 
-    if method == "initialize":
-        return {
-            "jsonrpc": "2.0",
-            "id": msg_id,
-            "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
-                "serverInfo": {
-                    "name": "local-md-rag",
-                    "version": __version__,
-                },
-            },
-        }
-
-    if method == "ping":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
-
-    if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS_SPEC}}
-
-    if method == "tools/call":
-        tool_name = str(params.get("name") or "")
-        arguments = params.get("arguments") or {}
-        if not isinstance(arguments, dict):
+    try:
+        method = msg.get("method")
+        if not isinstance(method, str) or not method.strip():
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
-                "error": {"code": -32602, "message": "Invalid params: 'arguments' must be an object"},
+                "error": {"code": -32600, "message": "Invalid Request: method must be a non-empty string"},
             }
-        try:
-            result = _dispatch_tool(tool_name, arguments, vault_dir=vault_dir, db_path=db_path)
-        except Exception as exc:
-            _log_err(f"Tool '{tool_name}' error: {exc}")
-            result = _tool_result({"error": str(exc)}, is_error=True)
-        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
-    return {
-        "jsonrpc": "2.0",
-        "id": msg_id,
-        "error": {"code": -32601, "message": f"Method not found: {method}"},
-    }
+        raw_params = msg.get("params")
+        if raw_params is None:
+            params: Dict[str, Any] = {}
+        elif not isinstance(raw_params, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": "Invalid params: params must be an object"},
+            }
+        else:
+            params = raw_params
+
+        if method == "initialize":
+            client_proto = params.get("protocolVersion")
+            proto_version = (
+                client_proto.strip()
+                if isinstance(client_proto, str) and client_proto.strip()
+                else PROTOCOL_VERSION
+            )
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "protocolVersion": proto_version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {
+                        "name": "local-md-rag",
+                        "version": __version__,
+                    },
+                },
+            }
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS_SPEC}}
+
+        if method == "tools/call":
+            raw_name = params.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32602, "message": "Invalid params: name must be a non-empty string"},
+                }
+            tool_name = raw_name.strip()
+
+            raw_args = params.get("arguments")
+            if raw_args is None:
+                arguments: Dict[str, Any] = {}
+            elif not isinstance(raw_args, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32602, "message": "Invalid params: arguments must be an object"},
+                }
+            else:
+                arguments = raw_args
+
+            try:
+                result = _dispatch_tool(tool_name, arguments, vault_dir=vault_dir, db_path=db_path)
+            except Exception as exc:
+                _log_err(f"Tool '{tool_name}' error: {exc}")
+                result = _tool_result({"error": str(exc)}, is_error=True)
+            return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+    except Exception as exc:
+        _log_err(f"Unhandled request error: {exc}")
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32603, "message": "Internal error"},
+        }
 
 
 def serve_stdio(vault_dir: Path, db_path: Path) -> int:
@@ -289,7 +333,19 @@ def serve_stdio(vault_dir: Path, db_path: Path) -> int:
                 }
             )
             continue
-        resp = handle_request(msg, vault_dir=vault_dir, db_path=db_path)
+        try:
+            resp = handle_request(msg, vault_dir=vault_dir, db_path=db_path)
+        except Exception as exc:
+            _log_err(f"Fatal handler error: {exc}")
+            resp = (
+                None
+                if "id" not in msg
+                else {
+                    "jsonrpc": "2.0",
+                    "id": msg.get("id"),
+                    "error": {"code": -32603, "message": "Internal error"},
+                }
+            )
         if resp is not None:
             _send_message(resp)
     return 0

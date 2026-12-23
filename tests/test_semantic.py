@@ -463,6 +463,158 @@ class TestSemanticEngine(unittest.TestCase):
                 conn.close()
             self.assertEqual(m3, "model-v2:e5")
 
+    def test_strict_category_only_no_leaks_all_paths(self) -> None:
+        # 1. Fresh DB with 0 embeddings -> MUST return 0 hits across docs/chunks/no-semantic/offline
+        empty_res_docs = search.search_vault(
+            "crash seo",
+            vault_dir=self.vault,
+            db_path=self.db,
+            category="incident",
+            category_only=True,
+            semantic=False,
+            log_query=False,
+        )
+        self.assertEqual(empty_res_docs["count"], 0)
+        self.assertEqual(empty_res_docs["results"], [])
+
+        empty_res_chunks = search.search_vault(
+            "crash seo",
+            vault_dir=self.vault,
+            db_path=self.db,
+            category="incident",
+            category_only=True,
+            chunks=True,
+            semantic=False,
+            log_query=False,
+        )
+        self.assertEqual(empty_res_chunks["count"], 0)
+        self.assertEqual(empty_res_chunks["results"], [])
+
+        # 2. With embeddings present: semantic=False and offline URL must NEVER leak product-seo.md
+        env = {"MD_RAG_EMBED_URL": self.base_url, "MD_RAG_EMBED_PROMPT_STYLE": "plain"}
+        with mock.patch.dict(os.environ, env):
+            semantic.sync_embeddings(self.vault, self.db, batch_size=2)
+
+        # --no-semantic docs
+        r_nosem_docs = search.search_vault(
+            "roadmap seo launch crash",
+            vault_dir=self.vault,
+            db_path=self.db,
+            category="incident",
+            category_only=True,
+            semantic=False,
+            log_query=False,
+        )
+        self.assertGreaterEqual(r_nosem_docs["count"], 1)
+        for item in r_nosem_docs["results"]:
+            self.assertEqual(item["rel_path"], "knowledge/incident-oom.md")
+
+        # --no-semantic chunks
+        r_nosem_chunks = search.search_vault(
+            "roadmap seo launch crash",
+            vault_dir=self.vault,
+            db_path=self.db,
+            category="incident",
+            category_only=True,
+            chunks=True,
+            semantic=False,
+            log_query=False,
+        )
+        self.assertGreaterEqual(r_nosem_chunks["count"], 1)
+        for item in r_nosem_chunks["results"]:
+            self.assertEqual(item["rel_path"], "knowledge/incident-oom.md")
+            self.assertEqual(item["top_category"], "incident")
+
+        # Unreachable offline URL (docs & chunks)
+        r_off_docs = search.search_vault(
+            "roadmap seo launch crash",
+            vault_dir=self.vault,
+            db_path=self.db,
+            category="incident",
+            category_only=True,
+            chunks=False,
+            embed_urls=["http://127.0.0.1:1"],
+            embed_timeout_ms=100,
+            log_query=False,
+        )
+        self.assertGreaterEqual(r_off_docs["count"], 1)
+        for item in r_off_docs["results"]:
+            self.assertEqual(item["rel_path"], "knowledge/incident-oom.md")
+
+        r_off_chunks = search.search_vault(
+            "roadmap seo launch crash",
+            vault_dir=self.vault,
+            db_path=self.db,
+            category="incident",
+            category_only=True,
+            chunks=True,
+            embed_urls=["http://127.0.0.1:1"],
+            embed_timeout_ms=100,
+            log_query=False,
+        )
+        self.assertGreaterEqual(r_off_chunks["count"], 1)
+        for item in r_off_chunks["results"]:
+            self.assertEqual(item["rel_path"], "knowledge/incident-oom.md")
+            self.assertEqual(item["top_category"], "incident")
+
+        # Pure non-matching query with category_only -> 0 hits (never leaks product-seo.md)
+        r_miss = search.search_vault(
+            "pricing analytics roadmap",
+            vault_dir=self.vault,
+            db_path=self.db,
+            category="incident",
+            category_only=True,
+            semantic=False,
+            log_query=False,
+        )
+        self.assertEqual(r_miss["count"], 0)
+
+    def test_post_embeddings_retry_respects_remaining_deadline(self) -> None:
+        import urllib.error
+
+        req_timeouts: List[float] = []
+        call_idx = 0
+
+        def _fake_urlopen(req, timeout=0):
+            nonlocal call_idx
+            call_idx += 1
+            req_timeouts.append(float(timeout))
+            if call_idx == 1:
+                time.sleep(0.12)
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", hdrs={}, fp=None
+                )
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.read.return_value = json.dumps(
+                {"data": [{"index": 0, "embedding": [1.0, 0.0]}]}
+            ).encode("utf-8")
+            return resp
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            vecs = semantic._post_embeddings(self.base_url, "a" * 300, timeout_s=0.35)
+        self.assertEqual(len(vecs), 1)
+        self.assertEqual(len(req_timeouts), 2)
+        self.assertLess(req_timeouts[1], 0.35 - 0.08)
+
+        # If remaining budget <= 0.03s, re-raise without retrying
+        call_idx = 0
+        req_timeouts.clear()
+
+        def _slow_fail(req, timeout=0):
+            nonlocal call_idx
+            call_idx += 1
+            req_timeouts.append(float(timeout))
+            time.sleep(0.10)
+            raise urllib.error.HTTPError(
+                req.full_url, 500, "Server Error", hdrs={}, fp=None
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=_slow_fail):
+            with self.assertRaises(urllib.error.HTTPError):
+                semantic._post_embeddings(self.base_url, "b" * 300, timeout_s=0.11)
+        self.assertEqual(len(req_timeouts), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

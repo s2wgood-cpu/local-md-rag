@@ -205,6 +205,114 @@ class TestLogAppend(unittest.TestCase):
             self.assertEqual(config.get_embed_model(vault_dir=self.vault), "env-model")
             self.assertEqual(config.get_embed_prompt_style(vault_dir=self.vault), "embeddinggemma")
 
+    def test_vault_boundary_and_private_dir_enforcement(self) -> None:
+        outside = Path(self._tmp.name) / "outside.md"
+        outside_orig = "# Outside\n\nUNTOUCHED_OUTSIDE\n"
+        outside.write_text(outside_orig, encoding="utf-8")
+
+        priv_dir = self.vault / "private-vault"
+        priv_dir.mkdir(parents=True, exist_ok=True)
+        priv_file = priv_dir / "README.md"
+        priv_orig = "# Private\n\nUNTOUCHED_PRIVATE\n"
+        priv_file.write_text(priv_orig, encoding="utf-8")
+
+        proj_dir = self.vault / "work-logs" / "projects"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        sym_outside = proj_dir / "sym_escape.md"
+        sym_outside.symlink_to(outside)
+
+        sym_priv = proj_dir / "sym_priv.md"
+        sym_priv.symlink_to(priv_file)
+
+        bad_targets = [
+            str(outside),
+            "private-vault/README.md",
+            "../outside.md",
+            str(sym_outside),
+            "sym_escape",
+            str(sym_priv),
+            "sym_priv",
+        ]
+        for target in bad_targets:
+            with self.subTest(target=target):
+                with self.assertRaises(ValueError):
+                    log_append.resolve_master(target, vault_dir=self.vault)
+                with self.assertRaises(ValueError):
+                    log_append.append_entry(
+                        target,
+                        "Injected",
+                        "- **Change**: should fail",
+                        vault_dir=self.vault,
+                        init_if_missing=True,
+                    )
+
+        # init_project_log must reject path separators and '..'
+        for bad_slug in ("../escape", "sub/name", "sub\\name", "a..b"):
+            with self.subTest(bad_slug=bad_slug):
+                with self.assertRaises(ValueError):
+                    log_append.init_project_log(bad_slug, vault_dir=self.vault)
+
+        # Target files must be completely untouched
+        self.assertEqual(outside.read_text(encoding="utf-8"), outside_orig)
+        self.assertEqual(priv_file.read_text(encoding="utf-8"), priv_orig)
+
+        # Unified lockfile naming between init_project_log and append_entry
+        master = log_append.init_project_log("lock-check", vault_dir=self.vault)
+        expected_lock = master.parent / f".{master.name}.lock"
+        self.assertEqual(log_append._lock_path_for(master), expected_lock)
+        seen_locks = []
+        orig_lock = log_append.file_lock
+
+        def _spy_lock(path: Path, *args, **kwargs):
+            seen_locks.append(Path(path))
+            return orig_lock(path, *args, **kwargs)
+
+        with mock.patch.object(log_append, "file_lock", side_effect=_spy_lock):
+            log_append.init_project_log("lock-check-2", vault_dir=self.vault)
+            log_append.append_entry(
+                "lock-check-2",
+                "Entry",
+                "- **Change**: unified lock",
+                vault_dir=self.vault,
+            )
+        m2 = (self.vault / "work-logs" / "projects" / "lock-check-2.md").resolve()
+        self.assertTrue(len(seen_locks) >= 2)
+        for lp in seen_locks:
+            self.assertEqual(lp.resolve(), m2.parent / f".{m2.name}.lock")
+
+    def test_atomic_lf_writes_and_no_tmp_leftovers(self) -> None:
+        master = log_append.init_project_log("lf-check", vault_dir=self.vault)
+        log_append.append_entry(
+            "lf-check",
+            "CRLF entry 1",
+            "- **Change**: line1\r\n- **Verify**: line2\r\n",
+            vault_dir=self.vault,
+            timestamp="2026-12-01 10:00",
+        )
+        log_append.append_entry(
+            "lf-check",
+            "CRLF entry 2",
+            "- **Change**: line3\r\n- **Verify**: line4\r\n",
+            vault_dir=self.vault,
+            timestamp="2026-12-02 10:00",
+            demote=["CRLF entry 1"],
+        )
+        arch = self.vault / "work-logs" / "archive" / "lf-check_prev.md"
+        self.assertTrue(master.exists())
+        self.assertTrue(arch.exists())
+
+        master_bytes = master.read_bytes()
+        arch_bytes = arch.read_bytes()
+        self.assertNotIn(b"\r\n", master_bytes)
+        self.assertNotIn(b"\r", master_bytes)
+        self.assertNotIn(b"\r\n", arch_bytes)
+        self.assertNotIn(b"\r", arch_bytes)
+        self.assertIn(b"\n", master_bytes)
+        self.assertIn(b"\n", arch_bytes)
+
+        tmp_files = list(self.vault.rglob("*.tmp"))
+        self.assertEqual(tmp_files, [])
+
 
 if __name__ == "__main__":
     unittest.main()

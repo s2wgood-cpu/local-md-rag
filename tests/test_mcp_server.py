@@ -197,6 +197,119 @@ class TestMcpServer(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(fake_out.getvalue())["result"], {})
 
+    def test_stdio_malformed_params_null_id_and_boundary_errors(self) -> None:
+        outside = Path(self._tmp.name) / "existing_outside.md"
+        outside_orig = "# Outside\n\nKEEP_INTACT\n"
+        outside.write_text(outside_orig, encoding="utf-8")
+
+        priv_readme = self.vault / "private-vault" / "README.md"
+        priv_orig = "# Private\n\nKEEP_PRIVATE_INTACT\n"
+        priv_readme.write_text(priv_orig, encoding="utf-8")
+
+        messages: List[Dict[str, Any]] = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26"},
+            },
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": None, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": []},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": "bad"},
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "search_memory", "arguments": "bad"},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "", "arguments": {}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "append_worklog",
+                    "arguments": {
+                        "project": str(outside),
+                        "title": "Escape",
+                        "body": "- **Change**: blocked",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "append_worklog",
+                    "arguments": {
+                        "project": "private-vault/README.md",
+                        "title": "Private",
+                        "body": "- **Change**: blocked",
+                    },
+                },
+            },
+            {"jsonrpc": "2.0", "id": 8, "method": "ping"},
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "vault_stats", "arguments": {}},
+            },
+        ]
+
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["MD_RAG_EMBED_URL"] = ""
+
+        stdin_payload = "\n".join(json.dumps(m) for m in messages) + "\n"
+        proc = subprocess.run(
+            [sys.executable, "-m", "local_md_rag.mcp_server", "--vault", str(self.vault)],
+            input=stdin_payload,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}")
+
+        out_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        # 11 messages total: 1 true notification (no id) -> 10 responses (including id: None)
+        self.assertEqual(len(out_lines), 10, f"out_lines={out_lines}")
+        responses = [json.loads(ln) for ln in out_lines]
+        by_id = {r["id"]: r for r in responses}
+
+        # Echoed protocolVersion
+        self.assertEqual(by_id[1]["result"]["protocolVersion"], "2025-03-26")
+
+        # id: null is a Request and MUST receive response with id: None
+        self.assertIn(None, by_id)
+        self.assertEqual(by_id[None]["result"], {})
+
+        # Malformed params / arguments / name return -32602
+        for bad_id in (2, 3, 4, 5):
+            self.assertIn("error", by_id[bad_id], f"Expected error for id={bad_id}")
+            self.assertEqual(by_id[bad_id]["error"]["code"], -32602)
+
+        # Boundary / private-dir append_worklog MUST return tool error (isError: True)
+        self.assertTrue(by_id[6]["result"]["isError"])
+        self.assertTrue(by_id[7]["result"]["isError"])
+        self.assertEqual(outside.read_text(encoding="utf-8"), outside_orig)
+        self.assertEqual(priv_readme.read_text(encoding="utf-8"), priv_orig)
+
+        # Server stayed alive and handled subsequent valid requests
+        self.assertEqual(by_id[8]["result"], {})
+        stats_payload = json.loads(by_id[9]["result"]["content"][0]["text"])
+        self.assertFalse(by_id[9]["result"]["isError"])
+        self.assertEqual(stats_payload["secret_vault_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

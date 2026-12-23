@@ -549,6 +549,7 @@ def _post_embeddings(
     model: Optional[str] = None,
     api_key: Optional[str] = None,
 ) -> List[List[float]]:
+    t_start = time.perf_counter()
     endpoint = config.normalize_embed_endpoint(url_or_base)
     eff_model = config.get_embed_model() if model is None else model
     eff_key = config.get_embed_api_key() if api_key is None else api_key
@@ -560,9 +561,12 @@ def _post_embeddings(
             body = resp.read()
     except urllib.error.HTTPError as exc:
         if exc.code in (400, 500) and isinstance(inputs, str) and len(inputs) > 220:
+            retry_timeout = float(timeout_s) - (time.perf_counter() - t_start)
+            if retry_timeout <= 0.03:
+                raise
             shrunk = inputs[:220].rstrip()
             retry_req = _build_embed_request(endpoint, shrunk, model=eff_model, api_key=eff_key)
-            with urllib.request.urlopen(retry_req, timeout=max(0.03, float(timeout_s))) as resp:
+            with urllib.request.urlopen(retry_req, timeout=retry_timeout) as resp:
                 body = resp.read()
         else:
             raise
@@ -1189,14 +1193,20 @@ def search_semantic_chunks(
         params.extend([clean_prefix, f"{clean_prefix}/%"])
     where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
-    sql = f"""
-        SELECT rel_path, chunk_idx, heading, line_start, line_end, content,
-               tier, updated, dim, vec, top_category, cat_scores_json
-        FROM chunk_embeddings
-        {where_sql}
-    """
+    if resolved_cat:
+        stage1_sql = f"""
+            SELECT chunk_id, rel_path, tier, dim, vec, top_category, cat_scores_json
+            FROM chunk_embeddings
+            {where_sql}
+        """
+    else:
+        stage1_sql = f"""
+            SELECT chunk_id, rel_path, tier, dim, vec, top_category
+            FROM chunk_embeddings
+            {where_sql}
+        """
     try:
-        rows = conn.execute(sql, params).fetchall()
+        rows = conn.execute(stage1_sql, params).fetchall()
     except sqlite3.OperationalError:
         return []
     if not rows:
@@ -1207,12 +1217,12 @@ def search_semantic_chunks(
 
     filtered_rows: List[Tuple[Any, ...]] = []
     for r in rows:
-        rp = str(r[0])
+        rp = str(r[1])
         if config.is_excluded_parts(rp.split("/"), private_dirs=private_dirs):
             continue
         if allowed_set is not None and rp not in allowed_set:
             continue
-        if int(r[8]) != q_len:
+        if int(r[3]) != q_len:
             continue
         filtered_rows.append(r)
 
@@ -1220,56 +1230,103 @@ def search_semantic_chunks(
         return []
 
     if np is not None:
-        concat = b"".join(bytes(r[9]) for r in filtered_rows)
+        concat = b"".join(bytes(r[4]) for r in filtered_rows)
         mat = np.frombuffer(concat, dtype="<f2").reshape(len(filtered_rows), q_len).astype(np.float32)
         q_np = np.asarray(q_norm, dtype=np.float32)
         sims = (mat @ q_np).tolist()
     else:
         unpack_fn = struct.Struct(f"<{q_len}e").unpack
         mul = operator.mul
-        sims = [sum(map(mul, q_tuple, unpack_fn(r[9]))) for r in filtered_rows]
+        sims = [sum(map(mul, q_tuple, unpack_fn(r[4]))) for r in filtered_rows]
 
-    scored: List[Dict[str, Any]] = []
+    candidates: List[Tuple[int, str, str, str, float, float, Optional[Dict[str, float]]]] = []
     for r, cos_sim in zip(filtered_rows, sims):
         cos_f = float(cos_sim)
         if cos_f < 0.20 and not category_only:
             continue
-        top_cat = str(r[10] or "")
-        raw_cat_json = str(r[11] or "{}")
-        cat_scores: Dict[str, float] = {}
-        if raw_cat_json and raw_cat_json != "{}":
-            try:
-                cat_scores = json.loads(raw_cat_json)
-            except ValueError:
-                cat_scores = {}
-
-        tier = str(r[6])
+        top_cat = str(r[5] or "")
+        cat_scores: Optional[Dict[str, float]] = None
+        tier = str(r[2])
         score = max(0.0, cos_f) * _tier_multiplier(tier, archive_intent)
         if resolved_cat:
-            cat_score = float(cat_scores.get(resolved_cat, 0.0))
             if category_only and top_cat != resolved_cat:
                 continue
+            raw_cat_json = str(r[6] or "{}")
+            parsed_scores: Dict[str, float] = {}
+            if raw_cat_json and raw_cat_json != "{}":
+                try:
+                    parsed_scores = json.loads(raw_cat_json)
+                except ValueError:
+                    parsed_scores = {}
+            cat_scores = parsed_scores
+            cat_score = float(parsed_scores.get(resolved_cat, 0.0))
             score *= 1.0 + 0.35 * max(0.0, cat_score)
 
-        scored.append(
-            {
-                "rel_path": str(r[0]),
-                "chunk_idx": int(r[1]),
-                "heading": str(r[2]),
-                "line_start": int(r[3]),
-                "line_end": int(r[4]),
-                "content": str(r[5]),
-                "tier": tier,
-                "updated": str(r[7] or ""),
-                "cos_sim": round(cos_f, 4),
-                "score": round(score, 4),
-                "top_category": top_cat,
-                "cat_scores": cat_scores,
-            }
+        candidates.append(
+            (
+                int(r[0]),
+                str(r[1]),
+                tier,
+                top_cat,
+                round(cos_f, 4),
+                round(score, 4),
+                cat_scores,
+            )
         )
 
-    scored.sort(key=lambda x: (-x["score"], -x["cos_sim"], x["rel_path"], x["chunk_idx"]))
-    return scored[: max(1, int(limit or 8))]
+    if not candidates:
+        return []
+
+    candidates.sort(key=lambda x: (-x[5], x[1], x[0]))
+    winners = candidates[: max(1, int(limit or 8))]
+    winner_ids = [w[0] for w in winners]
+    placeholders = ",".join("?" for _ in winner_ids)
+    try:
+        detail_rows = conn.execute(
+            f"""
+            SELECT chunk_id, chunk_idx, heading, line_start, line_end, content, updated, cat_scores_json
+            FROM chunk_embeddings
+            WHERE chunk_id IN ({placeholders})
+            """,
+            winner_ids,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+    details_by_id = {int(dr[0]): dr for dr in detail_rows}
+    results: List[Dict[str, Any]] = []
+    for chunk_id, rp, tier, top_cat, cos_r, score_r, pre_cat_scores in winners:
+        dr = details_by_id.get(chunk_id)
+        if dr is None:
+            continue
+        if pre_cat_scores is not None:
+            cat_scores_out = pre_cat_scores
+        else:
+            raw_cat_json = str(dr[7] or "{}")
+            cat_scores_out = {}
+            if raw_cat_json and raw_cat_json != "{}":
+                try:
+                    cat_scores_out = json.loads(raw_cat_json)
+                except ValueError:
+                    cat_scores_out = {}
+
+        results.append(
+            {
+                "rel_path": rp,
+                "chunk_idx": int(dr[1]),
+                "heading": str(dr[2]),
+                "line_start": int(dr[3]),
+                "line_end": int(dr[4]),
+                "content": str(dr[5]),
+                "tier": tier,
+                "updated": str(dr[6] or ""),
+                "cos_sim": cos_r,
+                "score": score_r,
+                "top_category": top_cat,
+                "cat_scores": cat_scores_out,
+            }
+        )
+    return results
 
 
 def extract_fts_chunks(
