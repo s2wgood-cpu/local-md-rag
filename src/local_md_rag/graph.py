@@ -9,7 +9,7 @@ import re
 import sqlite3
 import time
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -523,7 +523,13 @@ def build_vault_graph(
 
         updated = str(parsed.get("updated") or "").strip()
         if not updated:
-            updated = datetime.fromtimestamp(st.st_mtime).astimezone().strftime("%Y-%m-%d")
+            try:
+                updated = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).astimezone().strftime("%Y-%m-%d")
+            except (OSError, OverflowError, ValueError):
+                try:
+                    updated = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%d")
+                except (OSError, OverflowError, ValueError):
+                    updated = ""
 
         no_fence = auditor.FENCED_CODE_RE.sub("", raw_txt)
         has_active_state = bool(active_state_re.search(no_fence))
