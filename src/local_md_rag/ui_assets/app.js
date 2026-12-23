@@ -154,29 +154,112 @@
     document.body.removeChild(ta);
   }
 
+  /* ---- Session-Scoped Auth Token ---- */
+  var TOKEN_STORAGE_KEY = "mdrag-ui-token";
+  var tokenPromptPromise = null;
+
+  function getAuthToken() {
+    try {
+      return sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function setAuthToken(tok) {
+    var cleaned = tok == null ? "" : String(tok).trim();
+    try {
+      if (cleaned) sessionStorage.setItem(TOKEN_STORAGE_KEY, cleaned);
+      else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    } catch (e) {}
+    return cleaned;
+  }
+
+  function captureAuthTokenFromHash() {
+    var hash = window.location.hash || "";
+    if (hash.indexOf("#token=") !== 0) return;
+    var raw = hash.slice("#token=".length);
+    var ampIdx = raw.indexOf("&");
+    if (ampIdx !== -1) raw = raw.slice(0, ampIdx);
+    var decoded = raw;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch (e) {}
+    if (decoded.trim()) setAuthToken(decoded);
+    try {
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    } catch (e) {}
+  }
+
+  function promptForAuthToken(staleToken) {
+    var current = getAuthToken();
+    if (current && current !== staleToken) {
+      return Promise.resolve(current);
+    }
+    if (tokenPromptPromise) return tokenPromptPromise;
+    setAuthToken("");
+    tokenPromptPromise = new Promise(function (resolve) {
+      var entered = "";
+      try {
+        var reply = window.prompt("This Observatory server requires an access token (--token):");
+        if (reply !== null) entered = setAuthToken(reply);
+      } catch (e) {
+        entered = "";
+      }
+      resolve(entered);
+    }).then(function (tok) {
+      tokenPromptPromise = null;
+      return tok;
+    });
+    return tokenPromptPromise;
+  }
+
+  captureAuthTokenFromHash();
+
   /* ---- API Helpers ---- */
-  function apiGet(path) {
+  function buildApiHeaders(baseHeaders, token) {
+    var headers = {};
+    var keys = Object.keys(baseHeaders);
+    for (var i = 0; i < keys.length; i++) headers[keys[i]] = baseHeaders[keys[i]];
+    if (token) headers["X-MD-RAG-Token"] = token;
+    return headers;
+  }
+
+  function apiRequest(path, initBase, baseHeaders, retried) {
     var fullUrl = path.indexOf("/") === 0 ? (API_BASE + path) : path;
-    return fetch(fullUrl, { method: "GET", headers: { "Accept": "application/json" } }).then(function (res) {
-      return res.json().then(function (data) {
+    var token = getAuthToken();
+    var opts = {
+      method: initBase.method,
+      headers: buildApiHeaders(baseHeaders, token)
+    };
+    if (initBase.body !== undefined) opts.body = initBase.body;
+    return fetch(fullUrl, opts).then(function (res) {
+      if (res.status === 401 && !retried) {
+        return promptForAuthToken(token).then(function (nextTok) {
+          if (nextTok) return apiRequest(path, initBase, baseHeaders, true);
+          return res.json().catch(function () { return {}; }).then(function (data) {
+            throw new Error(data.error || ("HTTP " + res.status));
+          });
+        });
+      }
+      return res.json().catch(function () { return {}; }).then(function (data) {
         if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
         return data;
       });
     });
   }
 
+  function apiGet(path) {
+    return apiRequest(path, { method: "GET" }, { "Accept": "application/json" }, false);
+  }
+
   function apiPost(path, payload) {
-    var fullUrl = path.indexOf("/") === 0 ? (API_BASE + path) : path;
-    return fetch(fullUrl, {
-      method: "POST",
-      headers: POST_HEADERS,
-      body: JSON.stringify(payload || {})
-    }).then(function (res) {
-      return res.json().then(function (data) {
-        if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
-        return data;
-      });
-    });
+    return apiRequest(
+      path,
+      { method: "POST", body: JSON.stringify(payload || {}) },
+      POST_HEADERS,
+      false
+    );
   }
 
   /* ---- Theme ---- */

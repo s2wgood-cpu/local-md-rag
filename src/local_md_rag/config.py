@@ -26,10 +26,108 @@ DEFAULT_PRIVATE_DIRS: frozenset[str] = frozenset(
 )
 
 DEFAULT_EMBED_TIMEOUT_MS = 950
-DEFAULT_WORKLOG_DIRNAME = "work-logs"
-KO_WORKLOG_DIRNAME = "작업-로그"
 VAULT_CONFIG_FILENAME = ".md-rag.json"
 VALID_PROMPT_STYLES: frozenset[str] = frozenset({"plain", "embeddinggemma", "e5"})
+
+# Locale presets keep the default OSS experience 100% standard English while
+# allowing opt-in Korean Obsidian vault conventions via explicit arg,
+# MD_RAG_LOCALE_PRESET, .md-rag.json ("locale_preset"), or auto-detection.
+LOCALE_PRESETS: Dict[str, Dict[str, Any]] = {
+    "default": {
+        "worklog_dirs": ("work-logs",),
+        "project_subpath": "projects",
+        "archive_subpath": "archive",
+        "archive_dir_markers": ("_archive", "archive", "archives"),
+        "raw_archive_markers": ("_archive",),
+        "standard_archive_markers": ("archive", "archives"),
+        "archive_prefixes": ("work-logs/archive/",),
+        "core_prefixes": ("work-logs/projects/",),
+        "core_index_paths": ("work-logs/00_index.md", "work-logs/index.md"),
+        "core_top_dirs": ("rules", "memory", "admin", "dashboard"),
+        "knowledge_top_dirs": ("knowledge", "notes", "docs"),
+        "catalog_subdirs": ("catalog",),
+        "index_stems": ("readme", "index", "00_index"),
+        "active_state_headings": ("Active State",),
+        "project_top_dirs": ("projects", "work-logs"),
+    },
+    "ko": {
+        "worklog_dirs": ("work-logs", "작업-로그"),
+        "project_subpath": "프로젝트",
+        "archive_subpath": "아카이브",
+        "archive_dir_markers": (
+            "_archive",
+            "archive",
+            "archives",
+            ".raw_archives",
+            "_legacy_drafts",
+        ),
+        "raw_archive_markers": ("_archive", ".raw_archives", "_legacy_drafts"),
+        "standard_archive_markers": ("archive", "archives", "아카이브"),
+        "archive_prefixes": ("work-logs/archive/", "작업-로그/아카이브/"),
+        "core_prefixes": ("work-logs/projects/", "작업-로그/프로젝트/"),
+        "core_index_paths": (
+            "work-logs/00_index.md",
+            "work-logs/index.md",
+            "작업-로그/00_작업로그_종합_인덱스.md",
+        ),
+        "core_top_dirs": ("rules", "memory", "admin", "dashboard", "규칙-및-가이드"),
+        "knowledge_top_dirs": ("knowledge", "notes", "docs", "지식노트", "00_지식노트"),
+        "catalog_subdirs": ("catalog", "카탈로그"),
+        "index_stems": ("readme", "index", "00_index", "00_작업로그_종합_인덱스"),
+        "active_state_headings": ("Active State", "📌 현재 유효 상태"),
+        "project_top_dirs": ("projects", "work-logs", "프로젝트", "작업-로그"),
+    },
+}
+
+DEFAULT_WORKLOG_DIRNAME: str = LOCALE_PRESETS["default"]["worklog_dirs"][0]
+KO_WORKLOG_DIRNAME: str = LOCALE_PRESETS["ko"]["worklog_dirs"][1]
+
+
+def get_locale_preset(
+    vault_dir: Optional[Union[str, Path]] = None,
+    explicit: Optional[str] = None,
+) -> str:
+    """Resolve locale preset: explicit arg > MD_RAG_LOCALE_PRESET > .md-rag.json > auto-detect > 'default'."""
+    if explicit is not None and str(explicit).strip():
+        cand = str(explicit).strip().lower()
+        return cand if cand in LOCALE_PRESETS else "default"
+
+    env_preset = os.environ.get("MD_RAG_LOCALE_PRESET", "").strip().lower()
+    if env_preset:
+        return env_preset if env_preset in LOCALE_PRESETS else "default"
+
+    if vault_dir is not None and str(vault_dir).strip():
+        cfg_preset = load_vault_config(vault_dir).get("locale_preset")
+        if isinstance(cfg_preset, str) and cfg_preset.strip():
+            cand = cfg_preset.strip().lower()
+            return cand if cand in LOCALE_PRESETS else "default"
+
+        root = Path(vault_dir)
+        if (
+            root.exists()
+            and (root / KO_WORKLOG_DIRNAME).is_dir()
+            and not (root / DEFAULT_WORKLOG_DIRNAME).is_dir()
+        ):
+            return "ko"
+
+    return "default"
+
+
+def get_vault_conventions(
+    vault_dir: Optional[Union[str, Path]] = None,
+    preset: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return a copy of the resolved locale preset conventions (immutable tuple/str values)."""
+    resolved = get_locale_preset(vault_dir=vault_dir, explicit=preset)
+    return dict(LOCALE_PRESETS[resolved])
+
+
+def get_active_state_headings(
+    vault_dir: Optional[Union[str, Path]] = None,
+    preset: Optional[str] = None,
+) -> Tuple[str, ...]:
+    """Return Active State heading labels for the resolved locale preset."""
+    return tuple(get_vault_conventions(vault_dir=vault_dir, preset=preset)["active_state_headings"])
 
 
 def norm_nfc(text: str) -> str:
@@ -123,7 +221,7 @@ def resolve_worklog_dir(
     vault_dir: Path,
     override: Optional[str] = None,
 ) -> Path:
-    """Resolve worklog directory inside vault; auto-detects Korean folder when needed."""
+    """Resolve worklog directory inside vault using the active locale preset."""
     root = Path(vault_dir)
     if override and str(override).strip():
         cand = Path(override).expanduser()
@@ -136,31 +234,44 @@ def resolve_worklog_dir(
     if isinstance(cfg_dir, str) and cfg_dir.strip():
         cand = Path(cfg_dir.strip()).expanduser()
         return cand if cand.is_absolute() else root / cand
-    en_dir = root / DEFAULT_WORKLOG_DIRNAME
-    if en_dir.exists():
-        return en_dir
-    ko_dir = root / KO_WORKLOG_DIRNAME
-    if ko_dir.exists():
-        return ko_dir
-    return en_dir
+    worklog_dirs = get_vault_conventions(root)["worklog_dirs"]
+    for dirname in worklog_dirs:
+        cand = root / dirname
+        if cand.exists():
+            return cand
+    return root / worklog_dirs[0]
 
 
 def resolve_worklog_subdirs(vault_dir: Path, worklog_dir: Optional[Path] = None) -> tuple[Path, Path, Path]:
-    """Return (worklog_root, projects_dir, archive_dir), auto-detecting EN or KO layout."""
-    root = worklog_dir if worklog_dir is not None else resolve_worklog_dir(vault_dir)
-    if root.name == KO_WORKLOG_DIRNAME or (
-        not (root / "projects").exists() and (root / "프로젝트").exists()
-    ):
-        proj_dir = root / "프로젝트"
-    else:
-        proj_dir = root / "projects"
+    """Return (worklog_root, projects_dir, archive_dir) using the resolved locale preset."""
+    root_vault = Path(vault_dir)
+    preset = get_locale_preset(root_vault)
+    conventions = LOCALE_PRESETS[preset]
+    root = worklog_dir if worklog_dir is not None else resolve_worklog_dir(root_vault)
 
-    if root.name == KO_WORKLOG_DIRNAME or (
-        not (root / "archive").exists() and (root / "아카이브").exists()
-    ):
-        arch_dir = root / "아카이브"
+    default_proj = str(LOCALE_PRESETS["default"]["project_subpath"])
+    default_arch = str(LOCALE_PRESETS["default"]["archive_subpath"])
+    proj_sub = str(conventions["project_subpath"])
+    arch_sub = str(conventions["archive_subpath"])
+
+    if preset != "default":
+        alt_wl = str(conventions["worklog_dirs"][-1])
+        if root.name == alt_wl or (
+            not (root / default_proj).exists() and (root / proj_sub).exists()
+        ):
+            proj_dir = root / proj_sub
+        else:
+            proj_dir = root / default_proj
+
+        if root.name == alt_wl or (
+            not (root / default_arch).exists() and (root / arch_sub).exists()
+        ):
+            arch_dir = root / arch_sub
+        else:
+            arch_dir = root / default_arch
     else:
-        arch_dir = root / "archive"
+        proj_dir = root / default_proj
+        arch_dir = root / default_arch
 
     return root, proj_dir, arch_dir
 

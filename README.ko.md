@@ -1,10 +1,16 @@
 # local-md-rag
 
-**외부 의존성 0개(Zero-Dependency) 로컬 마크다운 RAG & 자동 회전 AI 장기 메모리 엔진 — Claude Code, Cursor, Codex, Gemini CLI, Obsidian 완벽 호환.**
+[![CI](https://github.com/s2wgood-cpu/local-md-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/s2wgood-cpu/local-md-rag/actions/workflows/ci.yml)
+![Python 3.9–3.13](https://img.shields.io/badge/python-3.9--3.13-blue)
+![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+[![Release](https://img.shields.io/github/v/release/s2wgood-cpu/local-md-rag)](https://github.com/s2wgood-cpu/local-md-rag/releases)
 
-기본적으로 **SQLite FTS5 100% 오프라인**으로 즉시 동작하며, 필요할 때 OpenAI 호환 `/v1/embeddings` 서버(Ollama, `llama.cpp`, LM Studio, vLLM, OpenAI)를 연결해 **하이브리드 float16 벡터 검색**으로 확장할 수 있습니다.
+**Claude Code · Cursor · Codex · Gemini CLI · Obsidian용 제로 의존성 로컬 마크다운 AI 메모리 레이어.**
 
-[English](README.md) · [한국어](README.ko.md) · [아키텍처](docs/ARCHITECTURE.md) · [에이전트 규칙 템플릿](docs/AGENT_RULES_TEMPLATE.md)
+Docker·Qdrant·Chroma가 과한 **`50–5,000`개 개인·팀 마크다운 노트**에 딱 맞춰 설계했습니다. **한국어 + 영어 하이브리드 SQLite FTS5**, **2단계 자동 회전 작업로그**(`## Active State` + `_prev.md` / `_YYYY-MM.md`로 메모리 노후화 방지), **내장 stdio MCP 서버**, **3D 지식 관측소(`md-rag-ui`)**를 외부 pip/npm 의존성 0개로 제공합니다. 기본 100% 오프라인으로 즉시 동작하며, 필요 시 OpenAI 호환 `/v1/embeddings` 서버(Ollama, `llama.cpp`, LM Studio, vLLM, OpenAI)를 연결해 float16 벡터 검색으로 확장할 수 있습니다.
+
+[English](README.md) · [한국어](README.ko.md) · [벤치마크](docs/BENCHMARKS.md) · [아키텍처](docs/ARCHITECTURE.md) · [보안](SECURITY.md) · [변경 로그](CHANGELOG.md)
 
 ![local-md-rag AI 메모리 관제실 — 3D 4단 계층 지식 그래프](docs/assets/observatory-3d-dark.png)
 
@@ -39,9 +45,47 @@
 
 ---
 
-## 60초 빠른 시작
+## 검증된 벤치마크 (`v0.2.0`)
 
-### 방법 A: 패키지 설치 (`pip install -e .`)
+`macOS arm64` (Python `3.9.6`, SQLite `3.51.0`, NumPy `1.26.4`) 실측 결과 — 전체 표와 방법론은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 참고:
+
+| 지표 | 베이스라인 / 환경 | `local-md-rag` |
+| :--- | :--- | :--- |
+| 한국어 조사 결합 Recall@1 (`ko_inflected`) | `0.0%` (`unicode61 AND`) / `90.0%` (`unicode61 OR`) | **`100.0%`** (`MRR 1.0000`, 전체 `100.0%`) |
+| 컨텍스트 페이로드 (`--chunks`, k=5 vs 상위 3개 전문) | `290,129`자 (50개 쿼리) | **`59,852`자 (`79.4%` 절감)** |
+| 콜드 색인 및 FTS5 검색 (`5,000`개 노트 / `15,000`청크) | ~2KB 한/영 노트 | **`1.69s` 빌드 · `23.0ms` p50 / `35.6ms` p95** |
+| 384d float16 정밀 벡터 스캔 (`15,000`청크) | 선택형 OpenAI 호환 임베딩 | **`0.88ms` p50 NumPy · `126.5ms` p50 stdlib** |
+| 오탐 차단률 / 비공개 카나리 누수 | `private-vault/` 포함 부정 쿼리 10건 | **`100.0%` 차단 · `0`건 누수** |
+
+직접 재현하기:
+
+```bash
+PYTHONPATH=src python3 benchmarks/run_benchmark.py --scales 100,1000,5000
+```
+
+### 언제 `local-md-rag`를 쓰고, 언제 전용 벡터 DB를 쓸까?
+
+- **최적 용도 (`local-md-rag`)**: **`50–5,000`개** 개인·팀 마크다운/Obsidian 노트, 단일 머신 AI 코딩 메모리(Claude Code · Cursor · Codex · Gemini CLI), 데몬 없는 오프라인 워크플로, 자동 회전 작업로그.
+- **임베딩 서버 없는 한/영 정밀 검색**: 식별자 분리 + 한국어 조사 제거를 기본 내장하고, 의미 기반 구출이 필요할 때만 선택형 임베딩 서버를 연결합니다.
+- **전용 벡터 DB(Chroma / Qdrant / pgvector / LanceDB) 권장**: **`50,000+`개** 문서, 멀티테넌트 ACL, 분산 복제, 엔터프라이즈급 ANN 인덱스가 필요한 경우.
+
+---
+
+## 10초 빠른 시작
+
+### 방법 A: 클론 없는 원라이너 (`uvx` / `pip`)
+
+```bash
+# 가장 빠른 방법 — git clone 없이 uvx로 MCP 서버 즉시 실행
+uvx --from git+https://github.com/s2wgood-cpu/local-md-rag md-rag-mcp --vault /path/to/vault
+# PyPI 배포 후:
+# uvx --from local-md-rag md-rag-mcp --vault /path/to/vault
+
+# 또는 pip으로 CLI 도구 바로 설치
+pip install git+https://github.com/s2wgood-cpu/local-md-rag.git
+```
+
+### 방법 B: 저장소 클론 설치 (`pip install -e .`) 및 `./starter-vault` 체험
 
 ```bash
 git clone https://github.com/s2wgood-cpu/local-md-rag.git
@@ -70,7 +114,7 @@ md-rag-log --vault ./starter-vault -m sample-api \
 md-rag-ui --vault ./starter-vault --open
 ```
 
-### 방법 B: 무설치 실행 (`PYTHONPATH=src`)
+### 방법 C: 무설치 실행 (`PYTHONPATH=src`)
 
 ```bash
 PYTHONPATH=src python3 -m local_md_rag.search "oom memory" --vault ./starter-vault
@@ -100,6 +144,9 @@ PYTHONPATH=src python3 -m local_md_rag.web_ui --vault ./starter-vault --open
 
 ```bash
 md-rag-ui --vault /path/to/vault --open
+
+# 보안 강화 모드 (v0.2.0): 인증 토큰 필수화 + 변경 엔드포인트 차단
+md-rag-ui --vault /path/to/vault --token "$SECRET" --read-only
 ```
 
 - **외부 의존성 0개 2D / 3D 계층형 심도 그래프(Stratified Depth Graph)**: 4개 홀로그램 계층(`Core/MOC → Projects → Knowledge → Archive`) 위에서 위키링크와 **Semantic Bridges**를 부드러운 3D 궤도 투영, 우클릭 드래그 Z축 관통 다이브(Right-drag Z-axis fly-through dive, 근평면 클리핑 지원), 계층 깊이 조절, `1-hop / 2-hop / All` 드릴다운으로 탐색합니다.
@@ -108,7 +155,7 @@ md-rag-ui --vault /path/to/vault --open
 - **프로젝트 Active State 카드 & 안전 아카이브 이동(Demote)**: 작업로그 건수·용량 임계치 게이지와 `## Active State` 요약을 확인하고 오래된 항목을 안전하게 `_prev.md`로 이동합니다.
 - **볼트 위생 감사(Vault Health Auditor)**: 고아 노트, 깨진 위키링크, 비대화 파일, 순서 경고를 읽기 전용으로 점검합니다.
 - **원클릭 MCP 설정 생성기**: Claude Desktop, Cursor, Windsurf, Claude Code, Antigravity용 설정 JSON을 복사하고 선택형 임베딩 서버 지연 시간을 테스트합니다.
-- **100% 외부 의존성 0개 & 오프라인 우선**: 순수 Python 표준 라이브러리 HTTP 서버와 바닐라 HTML/CSS/JS로 구성되어 CDN 호출이 없으며, 로컬 CSRF/Origin 보호와 서브패스 마운트(`/` 및 `/memory/` 등)를 지원합니다.
+- **보안 강화 (`v0.2.0`) & 오프라인 우선**: 순수 Python 표준 라이브러리 HTTP 서버와 바닐라 HTML/CSS/JS로 CDN 호출이 없으며, 엄격한 보안 헤더(`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`), 선택형 `--token` / `MD_RAG_UI_TOKEN` 인증(`Authorization: Bearer` 또는 `X-MD-RAG-Token`), `--read-only` 모드(`/api/sync`·`/api/worklogs/demote`·`/api/test-embed` 차단), 토큰 없는 비-루프백 `--host` 바인딩 경고, 서브패스 마운트(`/` 및 `/memory/` 등)를 지원합니다.
 
 ---
 
@@ -123,6 +170,14 @@ md-rag-ui --vault /path/to/vault --open
 | `append_worklog` | 파일 락 기반 최신순 작업로그 적재 + `state_add` + `demote` + 2단계 자동 회전 |
 | `audit_vault` | 읽기 전용 볼트 위생 감사 (고아 노트, 깨진 링크, 비대화, 순서 위반) |
 | `vault_stats` | 노트 수, 청크 수, 카테고리 분포, 비공개 폴더 격리 검증 |
+
+### 읽기 전용 MCP 모드 (`v0.2.0`)
+
+`--read-only`를 붙이면 `append_worklog` 도구를 숨기고 차단하며 SQLite를 읽기 전용으로 엽니다(감사 전용 또는 신뢰할 수 없는 에이전트 세션에 적합):
+
+```bash
+md-rag-mcp --vault /path/to/your-vault --read-only
+```
 
 ### Claude Code
 
@@ -209,6 +264,8 @@ md-rag-search "redis cache" --no-semantic --vault ./starter-vault
 | `MD_RAG_DB` | `<vault>/.local-md-rag/index.db` | SQLite 인덱스 경로 (POSIX `chmod 0600`) |
 | `MD_RAG_PRIVATE_DIRS` | *(기본 목록과 병합)* | 추가 제외 폴더명(쉼표 구분). 기본값(`private-vault`, `.private`, `.local-md-rag`, `.obsidian`, `.trash`, `.git`, `node_modules`, `__pycache__`) 항상 포함 |
 | `MD_RAG_WORKLOG_DIR` | `work-logs` *(`작업-로그` 자동 감지)* | 작업로그 루트 폴더명 |
+| `MD_RAG_LOCALE_PRESET` | `default` *(`ko` 자동 감지)* | 볼트 규칙 프리셋: `default`(순수 영문) 또는 `ko`(선택형 한국어 Obsidian 작업로그 규칙) |
+| `MD_RAG_UI_TOKEN` | `""` | `md-rag-ui` `/api/*` 선택형 Bearer / `X-MD-RAG-Token` 인증 토큰 (`--token` 우선) |
 | `MD_RAG_EMBED_URL` | `""` *(오프라인)* | 단일 OpenAI 호환 기본 URL 또는 `/v1/embeddings` URL |
 | `MD_RAG_EMBED_URLS` | `""` *(오프라인)* | 쉼표 구분 장애조치(failover) 임베딩 URL 목록 |
 | `MD_RAG_EMBED_API_KEY` | `""` | 선택형 Bearer 인증 키 |
@@ -224,6 +281,7 @@ md-rag-search "redis cache" --no-semantic --vault ./starter-vault
 
 ```json
 {
+  "locale_preset": "ko",
   "private_dirs": ["secrets", "personal-notes"],
   "worklog_dir": "work-logs",
   "embed_url": "http://localhost:11434/v1",
@@ -232,6 +290,8 @@ md-rag-search "redis cache" --no-semantic --vault ./starter-vault
   "embed_prompt_style": "plain"
 }
 ```
+
+> **로케일 프리셋 (`v0.2.0`)**: 기본 프리셋(`default`)은 순수 영문 규칙입니다. 한국어 Obsidian 작업로그 규칙이 필요하면 `MD_RAG_LOCALE_PRESET=ko` 또는 `.md-rag.json`의 `"locale_preset": "ko"`를 지정하세요(`작업-로그/` 폴더만 있는 경우 자동 감지됩니다).
 
 ---
 

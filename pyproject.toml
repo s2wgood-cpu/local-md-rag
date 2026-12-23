@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-md-rag"
-version = "0.1.1"
-description = "Zero-dependency local Markdown RAG & auto-rotating AI memory with SQLite FTS5, optional OpenAI-compatible hybrid vectors, and a built-in stdio MCP server."
+version = "0.2.0"
+description = "Local Markdown AI memory layer for Claude Code, Cursor & Codex — zero-dependency KO/EN SQLite FTS5, 2-Tier auto-rotating worklogs, stdio MCP server & 3D Observatory."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
@@ -42,11 +42,14 @@ dependencies = []
 
 [project.optional-dependencies]
 numpy = ["numpy>=1.24"]
+dev = ["ruff>=0.8", "build>=1.2", "twine>=5.0"]
 
 [project.urls]
 Homepage = "https://github.com/s2wgood-cpu/local-md-rag"
 Repository = "https://github.com/s2wgood-cpu/local-md-rag"
 Issues = "https://github.com/s2wgood-cpu/local-md-rag/issues"
+Changelog = "https://github.com/s2wgood-cpu/local-md-rag/blob/main/CHANGELOG.md"
+Security = "https://github.com/s2wgood-cpu/local-md-rag/blob/main/SECURITY.md"
 
 [project.scripts]
 md-rag-search = "local_md_rag.search:main"
@@ -59,4 +62,12 @@ md-rag-ui = "local_md_rag.web_ui:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-local_md_rag = ["ui_assets/*"]
+local_md_rag = ["ui_assets/*", "py.typed"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]

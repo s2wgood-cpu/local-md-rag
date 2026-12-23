@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -157,9 +158,27 @@ class TestVaultGraph(unittest.TestCase):
         self.assertEqual(sample["out_degree"], 2)  # alpha (deduped), old_prev; self-loop & fakes ignored
 
         gamma = node_map["knowledge/gamma.md"]
-        self.assertTrue(gamma["has_active_state"])  # Korean Active State heading
+        self.assertFalse(gamma["has_active_state"])  # Korean heading inactive under default preset
         self.assertEqual(gamma["category"], "infra")
         self.assertEqual(gamma["chunks"], 1)
+
+        # Under opt-in Korean preset, Korean Active State heading is recognized
+        old_preset = os.environ.get("MD_RAG_LOCALE_PRESET")
+        try:
+            os.environ["MD_RAG_LOCALE_PRESET"] = "ko"
+            g_ko = graph.build_vault_graph(
+                self.vault,
+                self.db_path,
+                include_archive=True,
+                include_semantic_bridges=False,
+            )
+            ko_map = {n["id"]: n for n in g_ko["nodes"]}
+            self.assertTrue(ko_map["knowledge/gamma.md"]["has_active_state"])
+        finally:
+            if old_preset is None:
+                os.environ.pop("MD_RAG_LOCALE_PRESET", None)
+            else:
+                os.environ["MD_RAG_LOCALE_PRESET"] = old_preset
 
         alpha = node_map["knowledge/alpha.md"]
         self.assertEqual(alpha["chunks"], 2)
@@ -256,6 +275,87 @@ class TestVaultGraph(unittest.TestCase):
             node_ids = {n["id"] for n in g["nodes"]}
             self.assertEqual(node_ids, {"knowledge/ok.md"})
             self.assertEqual(g["stats"]["semantic_bridges"], 0)
+            self.assertFalse(g["stats"]["bridges_truncated"])
+            self.assertEqual(g["stats"]["bridge_candidate_count"], 0)
+
+    def test_max_bridge_nodes_truncates_and_prioritizes_tiers(self) -> None:
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            v = Path(tmpdir) / "vault"
+            db = v / ".local-md-rag" / "index.db"
+            (v / "work-logs" / "projects").mkdir(parents=True)
+            (v / "work-logs" / "archive").mkdir(parents=True)
+            (v / "knowledge").mkdir(parents=True)
+
+            # 5 unlinked notes across tiers with identical vectors:
+            # Priority expected:
+            # 1. work-logs/00_INDEX.md (active_core)
+            # 2. work-logs/projects/proj.md (active_project)
+            # 3. knowledge/new_know.md (active_knowledge, newer mtime)
+            # Excluded from top 3:
+            # 4. knowledge/old_know.md (active_knowledge, older mtime)
+            # 5. work-logs/archive/arch_prev.md (archive)
+            notes = {
+                "work-logs/00_INDEX.md": ("# Core Index\n", 1000.0, "active_core"),
+                "work-logs/projects/proj.md": ("# Project\n", 1000.0, "active_project"),
+                "knowledge/new_know.md": ("# New Know\n", 5000.0, "active_knowledge"),
+                "knowledge/old_know.md": ("# Old Know\n", 2000.0, "active_knowledge"),
+                "work-logs/archive/arch_prev.md": ("# Arch\n", 9000.0, "archive"),
+            }
+            for rp, (txt, mtime, _) in notes.items():
+                p = v / rp
+                p.write_text(txt, encoding="utf-8")
+                os.utime(p, (mtime, mtime))
+
+            search.sync_index(v, db, force=True, auto_sync_ttl=0.0)
+            conn = sqlite3.connect(str(db))
+            try:
+                semantic.ensure_semantic_schema(conn)
+                for rp, (_, _, tier) in notes.items():
+                    _insert_chunk_embedding(
+                        conn, rp, 0, "Sec", [1.0, 0.0, 0.0, 0.0], tier=tier, top_category="dev"
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            g = graph.build_vault_graph(
+                v,
+                db,
+                include_archive=True,
+                include_semantic_bridges=True,
+                bridge_min_sim=0.78,
+                max_bridge_nodes=3,
+            )
+            self.assertTrue(g["ok"])
+            self.assertTrue(g["stats"]["bridges_truncated"])
+            self.assertEqual(g["stats"]["bridge_candidate_count"], 5)
+
+            sem_nodes = set()
+            for e in g["edges"]:
+                if e["type"] == "semantic":
+                    sem_nodes.add(e["source"])
+                    sem_nodes.add(e["target"])
+            self.assertEqual(
+                sem_nodes,
+                {
+                    "work-logs/00_INDEX.md",
+                    "work-logs/projects/proj.md",
+                    "knowledge/new_know.md",
+                },
+            )
+            self.assertNotIn("knowledge/old_know.md", sem_nodes)
+            self.assertNotIn("work-logs/archive/arch_prev.md", sem_nodes)
+
+            # Env var MD_RAG_MAX_BRIDGE_NODES is clamped >= 50
+            with mock.patch.dict(os.environ, {"MD_RAG_MAX_BRIDGE_NODES": "5"}):
+                self.assertEqual(graph._resolve_max_bridge_nodes(None), 50)
+            with mock.patch.dict(os.environ, {"MD_RAG_MAX_BRIDGE_NODES": "200"}):
+                self.assertEqual(graph._resolve_max_bridge_nodes(None), 200)
+            with mock.patch.dict(os.environ, {"MD_RAG_MAX_BRIDGE_NODES": "not-an-int"}):
+                self.assertEqual(graph._resolve_max_bridge_nodes(None), graph.DEFAULT_MAX_BRIDGE_NODES)
 
 
 if __name__ == "__main__":

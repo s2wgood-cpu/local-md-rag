@@ -776,6 +776,61 @@ class TestSemanticEngine(unittest.TestCase):
             conn.close()
         self.assertFalse(any("extra_secret" in p for p in paths))
 
+    def test_post_embeddings_rejects_oversized_response(self) -> None:
+        oversized = b"x" * (semantic.MAX_EMBED_RESP_BYTES + 10)
+        read_args: List[Any] = []
+
+        def _fake_read(n: Any = -1) -> bytes:
+            read_args.append(n)
+            return oversized if (n is None or n < 0) else oversized[:n]
+
+        fake_resp = mock.MagicMock()
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.read.side_effect = _fake_read
+
+        with mock.patch("urllib.request.OpenerDirector.open", return_value=fake_resp):
+            with self.assertRaises(ValueError) as ctx:
+                semantic._post_embeddings(self.base_url, "hello", timeout_s=2.0)
+
+        self.assertIn(str(semantic.MAX_EMBED_RESP_BYTES), str(ctx.exception))
+        self.assertEqual(read_args, [semantic.MAX_EMBED_RESP_BYTES + 1])
+
+    def test_post_embeddings_caps_http_error_body_read(self) -> None:
+        import io
+        import urllib.error
+
+        err_bytes = b"e" * (semantic.MAX_EMBED_ERR_BYTES + 1024)
+        err_fp = io.BytesIO(err_bytes)
+        err_read_args: List[Any] = []
+        orig_read = err_fp.read
+
+        def _spy_read(n: int = -1) -> bytes:
+            err_read_args.append(n)
+            return orig_read(n)
+
+        err_fp.read = _spy_read  # type: ignore[method-assign]
+        call_idx = 0
+
+        def _fake_open(opener_self, req, timeout=0):
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 500, "Server Error", hdrs={}, fp=err_fp
+                )
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.read.return_value = json.dumps(
+                {"data": [{"index": 0, "embedding": [1.0, 0.0]}]}
+            ).encode("utf-8")
+            return resp
+
+        with mock.patch("urllib.request.OpenerDirector.open", new=_fake_open):
+            vecs = semantic._post_embeddings(self.base_url, "z" * 300, timeout_s=2.0)
+
+        self.assertEqual(len(vecs), 1)
+        self.assertEqual(err_read_args, [semantic.MAX_EMBED_ERR_BYTES])
+
 
 if __name__ == "__main__":
     unittest.main()

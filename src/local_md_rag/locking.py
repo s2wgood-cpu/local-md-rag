@@ -22,6 +22,15 @@ except ImportError:
 
 
 _WINDOWS_LOCK_CONTENTION_ERRNOS = (errno.EACCES, errno.EDEADLK, errno.EAGAIN)
+_WINDOWS_LOCK_CONTENTION_WINERRORS = (32, 33)
+
+
+def _is_windows_lock_contention(exc: OSError) -> bool:
+    if exc.errno in _WINDOWS_LOCK_CONTENTION_ERRNOS:
+        return True
+    if getattr(exc, "winerror", None) in _WINDOWS_LOCK_CONTENTION_WINERRORS:
+        return True
+    return False
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -165,21 +174,13 @@ def file_lock(
     if _msvcrt is not None:
         fd = os.open(str(path), os.O_CREAT | os.O_RDWR)
         try:
-            fh = os.fdopen(fd, "r+b")
-        except Exception:
-            os.close(fd)
-            raise
-        try:
-            if os.fstat(fh.fileno()).st_size == 0:
-                fh.write(b"\0")
-                fh.flush()
-            fh.seek(0)
             while True:
                 try:
-                    _msvcrt.locking(fh.fileno(), _msvcrt.LK_NBLCK, 1)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
                     break
                 except OSError as exc:
-                    if exc.errno not in _WINDOWS_LOCK_CONTENTION_ERRNOS:
+                    if not _is_windows_lock_contention(exc):
                         raise
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -189,12 +190,15 @@ def file_lock(
                 yield
             finally:
                 try:
-                    fh.seek(0)
-                    _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
                 except OSError:
                     pass
         finally:
-            fh.close()
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         return
 
     # Pure-Python portable fallback using atomic lockfile creation with stale recovery

@@ -30,6 +30,8 @@ DEFAULT_MAX_CHUNK_CHARS = 1600
 DEFAULT_EMBED_TEXT_CAP = 500
 DEFAULT_CONTENT_CAP_CHARS = 1400
 DEFAULT_MIN_CHUNK_CHARS = 30
+MAX_EMBED_RESP_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_EMBED_ERR_BYTES = 64 * 1024          # 64 KiB
 
 # 6 universal domain categories (zero personal or project-specific terms)
 SEMANTIC_CATEGORIES: Dict[str, str] = {
@@ -563,6 +565,23 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
+def _read_bounded_response(resp: Any, max_bytes: int = MAX_EMBED_RESP_BYTES) -> bytes:
+    raw = resp.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"Embedding response exceeded {max_bytes} byte limit")
+    return raw
+
+
+def _read_error_body(exc: urllib.error.HTTPError, max_bytes: int = MAX_EMBED_ERR_BYTES) -> bytes:
+    if getattr(exc, "fp", None) is None:
+        return b""
+    try:
+        data = exc.read(max_bytes)
+        return data if isinstance(data, (bytes, bytearray)) else b""
+    except (OSError, ValueError):
+        return b""
+
+
 def _post_embeddings(
     url_or_base: str,
     inputs: Union[str, List[str]],
@@ -590,16 +609,17 @@ def _post_embeddings(
     opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
         with opener.open(req, timeout=max(0.03, float(timeout_s))) as resp:
-            body = resp.read()
+            body = _read_bounded_response(resp, MAX_EMBED_RESP_BYTES)
     except urllib.error.HTTPError as exc:
         if exc.code in (400, 500) and isinstance(inputs, str) and len(inputs) > 220:
             retry_timeout = float(timeout_s) - (time.perf_counter() - t_start)
+            _read_error_body(exc, MAX_EMBED_ERR_BYTES)
             if retry_timeout <= 0.03:
                 raise
             shrunk = inputs[:220].rstrip()
             retry_req = _build_embed_request(endpoint, shrunk, model=eff_model, api_key=eff_key)
             with opener.open(retry_req, timeout=retry_timeout) as resp:
-                body = resp.read()
+                body = _read_bounded_response(resp, MAX_EMBED_RESP_BYTES)
         else:
             raise
 

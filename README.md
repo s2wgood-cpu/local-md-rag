@@ -1,10 +1,16 @@
 # local-md-rag
 
-**Zero-dependency local Markdown RAG & auto-rotating AI memory for Claude Code, Cursor, Codex, Gemini CLI, and Obsidian.**
+[![CI](https://github.com/s2wgood-cpu/local-md-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/s2wgood-cpu/local-md-rag/actions/workflows/ci.yml)
+![Python 3.9–3.13](https://img.shields.io/badge/python-3.9--3.13-blue)
+![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+[![Release](https://img.shields.io/github/v/release/s2wgood-cpu/local-md-rag)](https://github.com/s2wgood-cpu/local-md-rag/releases)
 
-Works 100% offline with SQLite FTS5 out of the box — optionally upgrades to hybrid float16 vector search with any OpenAI-compatible `/v1/embeddings` server (Ollama, `llama.cpp`, LM Studio, vLLM, OpenAI).
+**A zero-dependency local Markdown AI memory layer for Claude Code, Cursor, Codex, Gemini CLI, and Obsidian.**
 
-[English](README.md) · [한국어](README.ko.md) · [Architecture](docs/ARCHITECTURE.md) · [Agent Rules Templates](docs/AGENT_RULES_TEMPLATE.md)
+Built specifically for **50–5,000 personal & team Markdown notes** where running Docker, Qdrant, or Chroma is overkill — combining **Korean + English hybrid SQLite FTS5**, **2-Tier auto-rotating worklogs** (`## Active State` + `_prev.md` / `_YYYY-MM.md` so AI memory never rots), a **built-in stdio MCP server**, and a **3D Knowledge Observatory (`md-rag-ui`)** with zero external pip/npm dependencies. Runs 100% offline out of the box and optionally adds float16 vector search via any OpenAI-compatible `/v1/embeddings` server (Ollama, `llama.cpp`, LM Studio, vLLM, OpenAI).
+
+[English](README.md) · [한국어](README.ko.md) · [Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ![local-md-rag AI Memory Observatory — 3D Stratified Knowledge Graph](docs/assets/observatory-3d-dark.png)
 
@@ -32,9 +38,47 @@ Works 100% offline with SQLite FTS5 out of the box — optionally upgrades to hy
 
 ---
 
-## 60-Second Quickstart
+## Verified Benchmarks (`v0.2.0`)
 
-### Option A: Editable Install
+Measured on `macOS arm64` (Python `3.9.6`, SQLite `3.51.0`, NumPy `1.26.4`) — full methodology and tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md):
+
+| Metric | Baseline / Setup | `local-md-rag` |
+| :--- | :--- | :--- |
+| Korean inflected Recall@1 (`ko_inflected`) | `0.0%` (`unicode61 AND`) / `90.0%` (`unicode61 OR`) | **`100.0%`** (`MRR 1.0000`, overall `100.0%`) |
+| Context payload (`--chunks`, k=5 vs top-3 full files) | `290,129` chars (50 queries) | **`59,852` chars (`79.4%` reduction)** |
+| Cold index & FTS5 search (`5,000` notes / `15,000` chunks) | ~2KB bilingual notes | **`1.69s` build · `23.0ms` p50 / `35.6ms` p95** |
+| Exact 384d float16 vector scan (`15,000` chunks) | Optional OpenAI-compat embeddings | **`0.88ms` p50 NumPy · `126.5ms` p50 stdlib** |
+| Negative-trap suppression / Secret canary leaks | 10 neg. queries incl. `private-vault/` canary | **`100.0%` suppressed · `0` leaks** |
+
+Reproduce locally:
+
+```bash
+PYTHONPATH=src python3 benchmarks/run_benchmark.py --scales 100,1000,5000
+```
+
+### When to use `local-md-rag` vs dedicated vector DBs
+
+- **Best fit (`local-md-rag`)**: **50–5,000** personal & team Markdown/Obsidian notes, single-machine AI coding memory (Claude Code / Cursor / Codex / Gemini CLI), zero-daemon offline workflows, and auto-rotating project worklogs.
+- **Bilingual precision without a model server**: Exact identifier splitting + Korean particle stripping out of the box, with optional OpenAI-compatible embeddings when you want semantic rescue.
+- **Honest limit — use Chroma / Qdrant / pgvector / LanceDB when**: You need **50,000+** documents, multi-tenant ACLs, distributed replication, or approximate nearest-neighbor (ANN) indexes at enterprise scale.
+
+---
+
+## 10-Second Quickstart
+
+### Option A: Zero-Clone One-Liner (`uvx` / `pip`)
+
+```bash
+# Fastest — run MCP server directly with uvx (no git clone needed)
+uvx --from git+https://github.com/s2wgood-cpu/local-md-rag md-rag-mcp --vault /path/to/vault
+# Or once published on PyPI:
+# uvx --from local-md-rag md-rag-mcp --vault /path/to/vault
+
+# Or install CLI tools directly via pip
+pip install git+https://github.com/s2wgood-cpu/local-md-rag.git
+```
+
+### Option B: Editable Install & Bundled `./starter-vault` Walkthrough
 
 ```bash
 git clone https://github.com/s2wgood-cpu/local-md-rag.git
@@ -63,7 +107,7 @@ md-rag-log --vault ./starter-vault -m sample-api \
 md-rag-ui --vault ./starter-vault --open
 ```
 
-### Option B: Zero-Install (No `pip` Required)
+### Option C: Zero-Install (No `pip` Required)
 
 ```bash
 PYTHONPATH=src python3 -m local_md_rag.search "oom memory" --vault ./starter-vault
@@ -93,6 +137,9 @@ Launch a visual, zero-dependency, offline-first observatory over your local vaul
 
 ```bash
 md-rag-ui --vault /path/to/vault --open
+
+# Hardened mode (v0.2.0): require auth token and block mutating endpoints
+md-rag-ui --vault /path/to/vault --token "$SECRET" --read-only
 ```
 
 - **Zero-Dependency 2D / 3D Stratified Depth Graph**: Explore wikilinks alongside **Semantic Bridges** across 4 hologram layers (`Core/MOC → Projects → Knowledge → Archive`) with smooth orbit projection, right-drag Z-axis fly-through dive (with near-plane clipping), adjustable layer depth, and interactive `1-hop / 2-hop / All` drill-down.
@@ -101,7 +148,7 @@ md-rag-ui --vault /path/to/vault --open
 - **Project Active State Cards & Safe Demote**: Monitor rolling worklog entry/size thresholds, review `## Active State` snapshots, and safely demote outdated entries to `_prev.md` archives.
 - **Vault Health Auditor**: Read-only structural checks for orphan notes, broken wikilinks, oversized logs, and worklog ordering warnings.
 - **1-Click MCP Config Generator**: Copy ready-to-use JSON snippets for Claude Desktop, Cursor, Windsurf, Claude Code, and Antigravity, and probe optional embedding endpoint latency.
-- **100% Zero External Dependencies & Offline-First**: Pure Python stdlib HTTP server and vanilla HTML/CSS/JS assets with no CDN calls, strict local CSRF/origin guards, and subpath-safe mounting (`/` or `/memory/`).
+- **Security Hardening (`v0.2.0`) & Offline-First**: Pure Python stdlib HTTP server and vanilla HTML/CSS/JS with zero CDN calls, strict security headers (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`), optional `--token` / `MD_RAG_UI_TOKEN` authentication (`Authorization: Bearer` or `X-MD-RAG-Token`), `--read-only` mode (blocks `/api/sync`, `/api/worklogs/demote`, and `/api/test-embed`), automatic warning when binding a non-loopback `--host` without a token, and subpath-safe mounting (`/` or `/memory/`).
 
 ---
 
@@ -116,6 +163,14 @@ The built-in stdio MCP server (`md-rag-mcp`) exposes 5 tools:
 | `append_worklog` | Lock-safe Newest-First log append + `state_add` + `demote` + 2-Tier Auto-Rotate |
 | `audit_vault` | Read-only check for orphans, broken wikilinks, oversized logs, and ordering |
 | `vault_stats` | Note counts, chunk counts, category distribution, and private exclusion check |
+
+### Read-Only MCP Mode (`v0.2.0`)
+
+Add `--read-only` to hide and block `append_worklog` while opening SQLite in read-only mode (ideal for untrusted agents or audit-only sessions):
+
+```bash
+md-rag-mcp --vault /path/to/your-vault --read-only
+```
 
 ### Claude Code
 
@@ -206,6 +261,8 @@ md-rag-search "redis cache" --no-semantic --vault ./starter-vault
 | `MD_RAG_DB` | `<vault>/.local-md-rag/index.db` | SQLite index path (`chmod 0600` on POSIX) |
 | `MD_RAG_PRIVATE_DIRS` | *(merged with defaults)* | Extra comma-separated excluded folder names. Defaults always include `private-vault`, `.private`, `.local-md-rag`, `.obsidian`, `.trash`, `.git`, `node_modules`, `__pycache__` |
 | `MD_RAG_WORKLOG_DIR` | `work-logs` *(auto-detects `작업-로그`)* | Worklog root directory inside vault |
+| `MD_RAG_LOCALE_PRESET` | `default` *(auto-detects `ko`)* | Vault convention preset: `default` (pure English) or `ko` (opt-in Korean Obsidian worklog conventions) |
+| `MD_RAG_UI_TOKEN` | `""` | Optional bearer / `X-MD-RAG-Token` auth token for `md-rag-ui` `/api/*` endpoints (`--token` overrides) |
 | `MD_RAG_EMBED_URL` | `""` *(offline)* | Single OpenAI-compatible base URL or `/v1/embeddings` URL |
 | `MD_RAG_EMBED_URLS` | `""` *(offline)* | Comma-separated failover embedding URLs |
 | `MD_RAG_EMBED_API_KEY` | `""` | Optional Bearer token for embedding API |
@@ -221,6 +278,7 @@ Optionally place a `.md-rag.json` file at the root of your vault to pin defaults
 
 ```json
 {
+  "locale_preset": "default",
   "private_dirs": ["secrets", "personal-notes"],
   "worklog_dir": "work-logs",
   "embed_url": "http://localhost:11434/v1",
@@ -229,6 +287,8 @@ Optionally place a `.md-rag.json` file at the root of your vault to pin defaults
   "embed_prompt_style": "plain"
 }
 ```
+
+> **Locale preset (`v0.2.0`)**: The default preset is pure English. Set `MD_RAG_LOCALE_PRESET=ko` or `"locale_preset": "ko"` in `.md-rag.json` to opt into Korean Obsidian worklog conventions (also auto-detected when only `작업-로그/` exists).
 
 ---
 

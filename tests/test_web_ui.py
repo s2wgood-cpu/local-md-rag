@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -293,15 +294,24 @@ class TestWebUI(unittest.TestCase):
         )
         self.assertEqual(st, 403)
 
-        # POST body > 128KB -> 413
+        # POST body > 128KB -> 413 (handle early server close on large send across macOS/Windows)
         oversized = b'{"x":"' + (b"a" * (130 * 1024)) + b'"}'
-        st, _, _ = self._request(
-            "POST",
-            "/api/sync",
-            body=oversized,
-            headers={"Content-Type": "application/json", "X-MD-RAG-UI": "1"},
-        )
-        self.assertEqual(st, 413)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5.0)
+        try:
+            conn.putrequest("POST", "/api/sync")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("X-MD-RAG-UI", "1")
+            conn.putheader("Content-Length", str(len(oversized)))
+            conn.endheaders()
+            try:
+                conn.send(oversized)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 413)
+        finally:
+            conn.close()
 
         # POST with valid header + localhost Origin -> 200
         st, data = self._post_json(
@@ -363,10 +373,141 @@ class TestWebUI(unittest.TestCase):
                 port=ro_port,
             )
             self.assertEqual(st, 403)
+
+            st, embed_ro = self._post_json(
+                "/api/test-embed",
+                {"url": "http://127.0.0.1:11434"},
+                headers={"X-MD-RAG-UI": "1"},
+                port=ro_port,
+            )
+            self.assertEqual(st, 403)
+            self.assertFalse(embed_ro["ok"])
+            self.assertIn("read-only", embed_ro["error"].lower())
         finally:
             ro_server.shutdown()
             ro_server.server_close()
             t.join(timeout=2.0)
+
+    def test_auth_token_and_security_headers_and_non_loopback_warning(self) -> None:
+        tok_backend = web_ui.VaultUIBackend(
+            self.vault,
+            self.db_path,
+            read_only=False,
+            auth_token="secret-xyz",
+        )
+        tok_srv = web_ui.create_server(tok_backend, host="127.0.0.1", port=0, ui_dir=self.ui_dir)
+        tok_port = tok_srv.server_address[1]
+        t = threading.Thread(target=tok_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Static UI stays accessible and carries full security headers
+            st, root_hdrs, _ = self._request("GET", "/", port=tok_port)
+            self.assertEqual(st, 200)
+            for h_name in (
+                "x-content-type-options",
+                "referrer-policy",
+                "x-frame-options",
+                "content-security-policy",
+            ):
+                self.assertIn(h_name, root_hdrs, f"Missing {h_name} on /")
+            self.assertEqual(root_hdrs["x-content-type-options"], "nosniff")
+            self.assertEqual(root_hdrs["referrer-policy"], "no-referrer")
+            self.assertEqual(root_hdrs["x-frame-options"], "DENY")
+            self.assertIn("frame-ancestors 'none'", root_hdrs["content-security-policy"])
+            self.assertIn("default-src 'self'", root_hdrs["content-security-policy"])
+
+            # Unauthenticated /api/* rejected with 401 + WWW-Authenticate: Bearer
+            for api_path in ("/api/overview", "/api/stats"):
+                st, hdrs, raw = self._request("GET", api_path, port=tok_port)
+                self.assertEqual(st, 401, f"Expected 401 for unauthenticated {api_path}")
+                self.assertEqual(hdrs.get("www-authenticate"), "Bearer")
+                self.assertIn("Unauthorized", json.loads(raw.decode("utf-8"))["error"])
+
+            # Wrong token rejected with 401
+            st, _, _ = self._request(
+                "GET",
+                "/api/overview",
+                headers={"Authorization": "Bearer wrong-token"},
+                port=tok_port,
+            )
+            self.assertEqual(st, 401)
+            st, _, _ = self._request(
+                "GET",
+                "/api/overview",
+                headers={"X-MD-RAG-Token": "wrong-token"},
+                port=tok_port,
+            )
+            self.assertEqual(st, 401)
+
+            # Unauthenticated POST /api/* rejected with 401
+            st, _ = self._post_json(
+                "/api/sync",
+                {"embed": False},
+                headers={"X-MD-RAG-UI": "1"},
+                port=tok_port,
+            )
+            self.assertEqual(st, 401)
+
+            # Valid Bearer token accepted with 200 and security headers present
+            st, api_hdrs, raw = self._request(
+                "GET",
+                "/api/overview",
+                headers={"Authorization": "Bearer secret-xyz"},
+                port=tok_port,
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw.decode("utf-8"))["ok"])
+            for h_name in (
+                "x-content-type-options",
+                "referrer-policy",
+                "x-frame-options",
+                "content-security-policy",
+            ):
+                self.assertIn(h_name, api_hdrs, f"Missing {h_name} on /api/overview")
+
+            # Valid X-MD-RAG-Token header accepted with 200
+            st, _, raw = self._request(
+                "GET",
+                "/api/overview",
+                headers={"X-MD-RAG-Token": "secret-xyz"},
+                port=tok_port,
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw.decode("utf-8"))["ok"])
+        finally:
+            tok_srv.shutdown()
+            tok_srv.server_close()
+            t.join(timeout=2.0)
+
+        # Binding non-loopback host without --token prints warning to stderr
+        import io
+
+        fake_srv = mock.MagicMock()
+        fake_srv.server_address = ("0.0.0.0", 8765)
+        fake_srv.serve_forever.side_effect = KeyboardInterrupt
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(web_ui, "create_server", return_value=fake_srv),
+            mock.patch.object(web_ui.sys, "stderr", stderr_buf),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("MD_RAG_UI_TOKEN", None)
+            rc = web_ui.main(["--vault", str(self.vault), "--host", "0.0.0.0", "--port", "0", "--no-open"])
+        self.assertEqual(rc, 0)
+        self.assertIn("WARNING", stderr_buf.getvalue())
+        self.assertIn("--token", stderr_buf.getvalue())
+
+        # Binding non-loopback host WITH --token suppresses warning
+        stderr_ok = io.StringIO()
+        with (
+            mock.patch.object(web_ui, "create_server", return_value=fake_srv),
+            mock.patch.object(web_ui.sys, "stderr", stderr_ok),
+        ):
+            rc = web_ui.main(
+                ["--vault", str(self.vault), "--host", "0.0.0.0", "--port", "0", "--token", "s3cr3t", "--no-open"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertNotIn("WARNING", stderr_ok.getvalue())
 
     def test_embed_endpoint_probe(self) -> None:
         _MockEmbedHandler.captured_auth = []
@@ -543,6 +684,27 @@ class TestWebUI(unittest.TestCase):
             self.assertEqual(spy.call_count, 2)
 
     def test_bundled_ui_assets_use_relative_subpath_urls(self) -> None:
+        class _ScriptInspector(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.scripts: List[Dict[str, Optional[str]]] = []
+                self.inline_bodies: List[str] = []
+                self._in_script = False
+
+            def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+                if tag.lower() == "script":
+                    attr_map = {k.lower(): v for k, v in attrs}
+                    self.scripts.append(attr_map)
+                    self._in_script = True
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag.lower() == "script":
+                    self._in_script = False
+
+            def handle_data(self, data: str) -> None:
+                if self._in_script and data.strip():
+                    self.inline_bodies.append(data)
+
         real_server = web_ui.create_server(
             self.backend,
             host="127.0.0.1",
@@ -556,12 +718,23 @@ class TestWebUI(unittest.TestCase):
             st, hdrs, body = self._request("GET", "/", port=real_port)
             self.assertEqual(st, 200)
             self.assertIn("text/html", hdrs.get("content-type", ""))
+            self.assertIn("script-src 'self'", hdrs.get("content-security-policy", ""))
             html = body.decode("utf-8")
+            self.assertIn("./assets/theme-init.js", html)
             self.assertIn("./assets/app.css", html)
             self.assertIn("./assets/graph.js", html)
             self.assertIn("./assets/app.js", html)
 
+            parser = _ScriptInspector()
+            parser.feed(html)
+            self.assertGreaterEqual(len(parser.scripts), 3)
+            for script_attrs in parser.scripts:
+                src = (script_attrs.get("src") or "").strip()
+                self.assertTrue(src, f"Found inline <script> without src attribute: {script_attrs}")
+            self.assertEqual(parser.inline_bodies, [], "Found inline <script> body in bundled index.html")
+
             expected_assets = (
+                ("/assets/theme-init.js", "application/javascript"),
                 ("/assets/app.css", "text/css"),
                 ("/assets/graph.js", "application/javascript"),
                 ("/assets/app.js", "application/javascript"),

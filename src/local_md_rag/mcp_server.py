@@ -126,6 +126,7 @@ def _dispatch_tool(
     *,
     vault_dir: Path,
     db_path: Path,
+    read_only: bool = False,
 ) -> Dict[str, Any]:
     if name == "search_memory":
         query = str(arguments.get("query") or "")
@@ -142,6 +143,7 @@ def _dispatch_tool(
             category=str(arguments.get("category") or ""),
             category_only=bool(arguments.get("category_only", False)),
             source="mcp",
+            read_only=read_only,
         )
         return _tool_result(res)
 
@@ -161,10 +163,16 @@ def _dispatch_tool(
             category=str(arguments.get("category") or ""),
             category_only=bool(arguments.get("category_only", False)),
             source="mcp",
+            read_only=read_only,
         )
         return _tool_result(res)
 
     if name == "append_worklog":
+        if read_only:
+            return _tool_result(
+                {"error": "append_worklog is disabled in --read-only mode"},
+                is_error=True,
+            )
         project = str(arguments.get("project") or "")
         title = str(arguments.get("title") or "")
         body = str(arguments.get("body") or "")
@@ -197,9 +205,9 @@ def _dispatch_tool(
         return _tool_result(res)
 
     if name == "vault_stats":
-        if not db_path.exists():
+        if not read_only and not db_path.exists():
             search.sync_index(vault_dir, db_path, force=False, auto_sync_ttl=0.0)
-        res = search.get_index_stats(db_path, vault_dir=vault_dir)
+        res = search.get_index_stats(db_path, vault_dir=vault_dir, read_only=read_only)
         return _tool_result(res)
 
     return _tool_result({"error": f"Unknown tool: {name}"}, is_error=True)
@@ -210,6 +218,7 @@ def handle_request(
     *,
     vault_dir: Path,
     db_path: Path,
+    read_only: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Handle one JSON-RPC 2.0 request/notification; return None for notifications."""
     is_notification = "id" not in msg
@@ -261,7 +270,12 @@ def handle_request(
             return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
 
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS_SPEC}}
+            tools = (
+                [t for t in TOOLS_SPEC if t["name"] != "append_worklog"]
+                if read_only
+                else TOOLS_SPEC
+            )
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tools}}
 
         if method == "tools/call":
             raw_name = params.get("name")
@@ -286,7 +300,13 @@ def handle_request(
                 arguments = raw_args
 
             try:
-                result = _dispatch_tool(tool_name, arguments, vault_dir=vault_dir, db_path=db_path)
+                result = _dispatch_tool(
+                    tool_name,
+                    arguments,
+                    vault_dir=vault_dir,
+                    db_path=db_path,
+                    read_only=read_only,
+                )
             except Exception as exc:
                 _log_err(f"Tool '{tool_name}' error: {exc}")
                 result = _tool_result({"error": str(exc)}, is_error=True)
@@ -306,14 +326,17 @@ def handle_request(
         }
 
 
-def serve_stdio(vault_dir: Path, db_path: Path) -> int:
+def serve_stdio(vault_dir: Path, db_path: Path, *, read_only: bool = False) -> int:
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, "reconfigure"):
             try:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except (OSError, ValueError, AttributeError):
                 pass
-    _log_err(f"Starting stdio server v{__version__} (vault={vault_dir}, db={db_path})")
+    _log_err(
+        f"Starting stdio server v{__version__} "
+        f"(vault={vault_dir}, db={db_path}, read_only={read_only})"
+    )
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -340,7 +363,7 @@ def serve_stdio(vault_dir: Path, db_path: Path) -> int:
             )
             continue
         try:
-            resp = handle_request(msg, vault_dir=vault_dir, db_path=db_path)
+            resp = handle_request(msg, vault_dir=vault_dir, db_path=db_path, read_only=read_only)
         except Exception as exc:
             _log_err(f"Fatal handler error: {exc}")
             resp = (
@@ -361,11 +384,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="local-md-rag stdio MCP server (JSON-RPC 2.0)")
     parser.add_argument("--vault", default="", help="Override vault directory path")
     parser.add_argument("--db", default="", help="Override SQLite DB path")
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Disable append_worklog and run search/stats in read-only SQLite mode",
+    )
     args = parser.parse_args(argv)
 
     vault_dir = config.resolve_vault_dir(args.vault or None)
     db_path = config.resolve_db_path(vault_dir, args.db or None)
-    return serve_stdio(vault_dir, db_path)
+    return serve_stdio(vault_dir, db_path, read_only=args.read_only)
 
 
 if __name__ == "__main__":

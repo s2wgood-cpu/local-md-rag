@@ -1,0 +1,1206 @@
+{
+  "version": "0.2.0",
+  "description": "100% synthetic bilingual (EN+KO) software-engineering benchmark corpus and labeled queries for local-md-rag. Zero PII.",
+  "notes": [
+    {
+      "rel_path": "work-logs/projects/sqlite-wal.md",
+      "title": "SQLite WAL Checkpoint Tuning",
+      "content": "---\ntitle: SQLite WAL Checkpoint Tuning\ntags: [sqlite, database, wal, performance]\naliases: [sqlite-wal-tuning, wal_autocheckpoint]\nsummary: Operational notes on SQLite WAL growth control, wal_autocheckpoint tuning, and busy_timeout contention.\nupdated: 2026-12-18\nstatus: active\n---\n\n# SQLite WAL Checkpoint Tuning\n\n## Active State\n\n- **Mode**: `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`\n- **Checkpoint**: `wal_autocheckpoint=1000` (4MB threshold)\n- **Contention**: `busy_timeout=5000` eliminates transient `SQLITE_BUSY` spikes\n- **Backup**: nightly `VACUUM INTO` snapshot to local SSD\n\n## Root Cause & Symptoms\n\nDuring burst writes from background workers, the `-wal` sidecar file expanded past 180MB because long-lived read snapshots pinned older WAL frames. Readers experienced tail latency climbing from 2ms to 45ms during `TRUNCATE` checkpoints. 에스큐엘라이트 쓰기 작업 중 읽기 트랜잭션이 오래 유지되면서 WAL 파일이 비대해지는 현상이 반복되었다.\n\n## Configuration & Fix\n\nWe shortened read transactions to close cursors immediately after fetching rows and scheduled periodic passive checkpoints on idle ticks. Set `wal_autocheckpoint=1000` and `journal_size_limit=67108864` so SQLite reclaims disk pages predictably.\n\n```sql\nPRAGMA journal_mode = WAL;\nPRAGMA busy_timeout = 5000;\nPRAGMA wal_autocheckpoint = 1000;\nPRAGMA journal_size_limit = 67108864;\n```\n\n### Checkpoint Modes Comparison\n\n- `PASSIVE`: non-blocking, safe on hot request paths.\n- `FULL`: waits for active readers to finish before flushing.\n- `RESTART`: resets WAL write position without truncating file.\n- `TRUNCATE`: shrinks `-wal` to zero bytes during maintenance windows.\n체크포인트 모드는 서비스 트래픽 패턴에 맞춰 패시브와 트렁케이트를 분리 운영한다.\n\n## Verification & Benchmarks\n\nSustained 1,200 writes/sec with 8 concurrent reader threads kept `-wal` under 12MB across a 30-minute soak test. p99 commit latency dropped from 38ms to 4.1ms with zero `SQLITE_BUSY` errors logged. 읽기/쓰기 동시 부하 테스트에서 체크포인트 지연 없이 안정적으로 유지되었다.\n\n## Runbook & Monitoring\n\nAlert when `-wal` file exceeds 64MB for more than 5 minutes or `sqlite_busy_retries_total` increases. Run `PRAGMA wal_checkpoint(TRUNCATE)` only after draining worker queues and verifying `openReadTransactions == 0`.\n"
+    },
+    {
+      "rel_path": "work-logs/projects/redis-eviction.md",
+      "title": "Redis Eviction & Memory Policy",
+      "content": "---\ntitle: Redis Eviction & Memory Policy\ntags: [redis, cache, memory, eviction]\naliases: [redis-maxmemory, allkeys-lfu]\nsummary: Memory limit sizing, maxmemory-policy selection, and hot-key eviction mitigation for Redis caches.\nupdated: 2026-12-16\nstatus: active\n---\n\n# Redis Eviction & Memory Policy\n\n## Active State\n\n- **Policy**: `maxmemory-policy allkeys-lfu`\n- **Limit**: `maxmemory 6gb` on 8GB node (25% OS + CoW headroom)\n- **Fragmentation**: `active-defrag-ignore-bytes 100mb`\n- **TTL Jitter**: ±10% randomized expiry to avoid stampede\n\n## Incident Summary\n\nUnder evening traffic spikes, the shared session and catalog cache hit 100% memory utilization and returned `OOM command not allowed when used memory > 'maxmemory'` errors. 레디스 메모리 캐시 만료 정책이 `noeviction`으로 설정되어 신규 세션 저장이 전면 실패하는 장애가 발생했다.\n\n## Policy Selection & Tradeoffs\n\nWe switched ephemeral caches to `allkeys-lfu` while isolating distributed locks and rate-limit counters on a separate `noeviction` instance. `volatile-lru` left un-expired keys stuck forever, whereas LFU keeps hot catalog items resident during burst scans.\n\n```conf\nmaxmemory 6gb\nmaxmemory-policy allkeys-lfu\nlfu-log-factor 10\nlfu-decay-time 1\n```\n\n### Avoiding Cache Stampede\n\nEvery write applies jittered TTL via `computeCacheTtlSec(baseTtl)` so bulk warmups do not expire simultaneously. Background refresh locks prevent thundering herd recomputation against PostgreSQL.\n\n## Memory Overhead Check\n\nLeave at least 25% host RAM free for fork copy-on-write during RDB snapshots and jemalloc fragmentation. Monitor `mem_fragmentation_ratio` and enable `activedefrag yes` when ratio stays above 1.4. 메모리 단편화 비율이 높아지면 응답 지연이 증가한다.\n\n## Verification Checklist\n\nConfirmed `evicted_keys` rises smoothly under synthetic 2x keyspace load without write rejections. Cache hit ratio stayed at 94.6% and p95 GET latency remained under 0.8ms.\n"
+    },
+    {
+      "rel_path": "work-logs/projects/k8s-oomkill.md",
+      "title": "Kubernetes OOMKilled Mitigation",
+      "content": "---\ntitle: Kubernetes OOMKilled Mitigation\ntags: [kubernetes, k8s, oom, containers]\naliases: [oomkill-runbook, OOMKilled]\nsummary: Diagnosing exit code 137 OOMKilled events, cgroup v2 memory limits, and JVM/Python heap alignment.\nupdated: 2026-12-19\nstatus: active\n---\n\n# Kubernetes OOMKilled Mitigation\n\n## Active State\n\n- **QoS Class**: Guaranteed (`requests.memory == limits.memory`) for stateful workers\n- **Python Workers**: `--max-requests 1000 --max-requests-jitter 100`\n- **Alerts**: alert at `container_memory_working_set_bytes / limit > 0.85`\n- **Exit Code**: 137 (`SIGKILL` from cgroup OOM killer)\n\n## Symptoms & Diagnosis\n\nAPI worker pods restarted sporadically every few hours with `lastState.terminated.reason: OOMKilled` and `exitCode: 137`. 쿠버네티스 파드 메모리 부족 종료 현상은 RSS가 cgroup 제한치를 순간 초과할 때 커널 OOM 킬러가 발생한다. Note that `container_memory_rss` and page cache inside `working_set_bytes` both count toward eviction pressure.\n\n## Memory Limit Alignment\n\nAligned runtime allocator limits to 75% of the container limit so garbage collection triggers before kernel kill. Replaced unbounded in-memory response caching with streaming iterators.\n\n```yaml\nresources:\n  requests:\n    memory: 1536Mi\n    cpu: 500m\n  limits:\n    memory: 1536Mi\n    cpu: 1000m\n```\n\n### Debugging Checklist\n\n1. `kubectl describe pod <name>` -> inspect `Last State` and events.\n2. Check `dmesg -T | grep -i oom` on the worker node.\n3. Compare `working_set_bytes` against `limit` over 24h in Prometheus.\n4. Enable `memray` or `py-spy` heap dump on `SIGUSR1` before restart.\n\n## Preventive Controls\n\nConfigured PodDisruptionBudget (`minAvailable: 2`), staggered worker restarts via jitter, and VerticalPodAutoscaler in recommendation-only mode. 파드 재시작 폭주를 막기 위해 메모리 사용량 임계치 알람을 85%에 설정했다.\n\n## Post-Fix Results\n\nZero `OOMKilled` terminations over 14 consecutive days under peak load. Memory working set stabilized at 62% of limit with predictable sawtooth GC recovery.\n"
+    },
+    {
+      "rel_path": "work-logs/projects/oauth-pkce-refresh.md",
+      "title": "OAuth PKCE Refresh Token Rotation",
+      "content": "---\ntitle: OAuth PKCE Refresh Token Rotation\ntags: [oauth, auth, pkce, security]\naliases: [pkce-verifier, refresh-rotation]\nsummary: Implementing OAuth 2.1 Authorization Code + PKCE verifier flow and single-use refresh token rotation.\nupdated: 2026-12-14\nstatus: active\n---\n\n# OAuth PKCE Refresh Token Rotation\n\n## Active State\n\n- **Flow**: Authorization Code + PKCE (`S256` challenge method)\n- **Verifier**: 64-byte CSPRNG `pkce-verifier` stored per login transaction\n- **Rotation**: single-use refresh token with 30s grace window for concurrent tabs\n- **Reuse Detection**: revokes entire token family on replay\n\n## Design & Security Goals\n\nPublic SPA and CLI clients cannot safely embed client secrets, so we enforce mandatory PKCE (`code_challenge_method=S256`) on every authorization request. 오어스 인증 과정에서 인가 코드 탈취를 방지하기 위해 코드 검증기와 회전형 리프레시 토큰을 적용했다.\n\n## Token Rotation Edge Cases\n\nTwo browser tabs refreshing simultaneously triggered spurious token-family revocation because the second request arrived 200ms after rotation. We added a 30-second idempotency window returning the newly minted pair for the exact same `deviceId` and hashed predecessor.\n\n```python\ndef validate_pkce_verifier(verifier: str, expected_challenge: str) -> bool:\n    digest = hashlib.sha256(verifier.encode('ascii')).digest()\n    computed = base64.urlsafe_b64encode(digest).rstrip(b'=').decode('ascii')\n    return hmac.compare_digest(computed, expected_challenge)\n```\n\n### Client Storage Strategy\n\nAccess tokens live strictly in memory (15-minute TTL). Refresh tokens sit in `HttpOnly; Secure; SameSite=Lax` cookies on web and OS keychain on CLI. LocalStorage persistence is prohibited.\n\n## Audit & Telemetry\n\nLog `token_family_id`, `rotation_count`, and `pkce_mismatch` counters without ever logging raw tokens or `pkce-verifier` values. Alert on abnormal replay spikes exceeding 5 events/minute. 토큰 재사용 탐지 로그에는 민감 값을 제외한다.\n\n## Verification\n\nAutomated integration tests cover expired access token, concurrent dual-tab refresh, tampered `pkce-verifier`, and replayed retired refresh token revocation.\n"
+    },
+    {
+      "rel_path": "work-logs/projects/postgres-deadlock.md",
+      "title": "PostgreSQL Deadlock Resolution",
+      "content": "---\ntitle: PostgreSQL Deadlock Resolution\ntags: [postgres, postgresql, database, deadlock]\naliases: [pg-deadlock, lock-ordering]\nsummary: Eliminating PostgreSQL 40P01 deadlocks via deterministic row lock ordering and retry backoff.\nupdated: 2026-12-17\nstatus: active\n---\n\n# PostgreSQL Deadlock Resolution\n\n## Active State\n\n- **Error**: `ERROR: deadlock detected (SQLSTATE 40P01)`\n- **Fix**: canonical ascending `ORDER BY id` before `SELECT ... FOR UPDATE`\n- **Retry**: `retryBackoffMs` jittered exponential retry up to 3 attempts\n- **Logging**: `log_lock_waits = on`, `deadlock_timeout = 1s`\n\n## Root Cause Analysis\n\nBatch settlement workers updated account balances in request arrival order: worker A locked account 101 then 205 while worker B locked 205 then 101. 포스트그레스 데드락 해결을 위해 트랜잭션 내 행 잠금 순서를 오름차순으로 고정해야 한다.\n\n## Lock Ordering Pattern\n\nSort all target primary keys before acquiring row locks, and use `FOR NO KEY UPDATE` when foreign-key columns are unchanged. Keep external HTTP calls strictly outside transaction boundaries.\n\n```sql\nBEGIN;\nSELECT id, balance FROM accounts\nWHERE id = ANY($1::bigint[])\nORDER BY id ASC\nFOR NO KEY UPDATE;\n-- apply deterministic balance deltas\nCOMMIT;\n```\n\n### Bounded Retry Helper\n\nEven with strict ordering, DDL or unique-index conflicts can produce transient serialization errors (`40001`, `40P01`). Our wrapper `executeWithRetry(tx, retryBackoffMs)` applies bounded exponential backoff (25ms, 60ms, 150ms + jitter).\n\n## Diagnostics Commands\n\nInspect blocked sessions with `pg_stat_activity` joined to `pg_locks` and `pg_blocking_pids(pid)`. Set `lock_timeout = '3s'` and `idle_in_transaction_session_timeout = '15s'` to avoid runaway queue pileups. 잠금 대기 세션이 누적되기 전에 타임아웃을 명확히 지정한다.\n\n## Verification\n\nStress harness running 32 concurrent bidirectional transfers completed 50,000 transactions with zero `40P01` deadlocks (down from ~42/hour before ordering fix).\n"
+    },
+    {
+      "rel_path": "work-logs/projects/docker-bridge-dns.md",
+      "title": "Docker Bridge DNS Resolution",
+      "content": "---\ntitle: Docker Bridge DNS Resolution\ntags: [docker, dns, networking, containers]\naliases: [docker-dns, embedded-dns]\nsummary: Fixing intermittent Docker user-defined bridge DNS timeouts on 127.0.0.11 and ndots delays.\nupdated: 2026-12-12\nstatus: active\n---\n\n# Docker Bridge DNS Resolution\n\n## Active State\n\n- **Network**: user-defined bridge (`172.28.0.0/16`) with embedded DNS `127.0.0.11`\n- **Options**: `dns_opt: [\"single-request-reopen\", \"ndots:1\"]`\n- **Healthcheck**: periodic `getaddrinfo` probe with 2s timeout\n- **Pool**: `keepAliveTimeout` enabled to cut lookup volume\n\n## Symptoms\n\nMicroservices inside Compose randomly failed external API calls with `Temporary failure in name resolution` after 5-second delays. 도커 브릿지 네트워크 환경에서 DNS 조회 타임아웃이 간헐적으로 발생하며 응답 지연이 급증했다.\n\n## Cause: Conntrack & IPv6 Parallel Lookup\n\nglibc sends A and AAAA DNS queries simultaneously over the same UDP socket port. Linux netfilter conntrack occasionally drops one packet during burst traffic, triggering a 5-second retransmit pause on `127.0.0.11`.\n\n```yaml\nservices:\n  api:\n    dns_opt:\n      - single-request-reopen\n      - timeout:2\n      - attempts:2\n      - ndots:1\n```\n\n### Custom Bridge vs Default Bridge\n\nAlways attach multi-container stacks to a user-defined bridge network rather than legacy default `bridge0`. Service names resolve reliably via `127.0.0.11` only on user-defined bridges.\n\n## Secondary Mitigation\n\nPin external upstream DNS resolvers explicitly on hosts running systemd-resolved (`127.0.0.53` stub conflicts inside DinD). 컨테이너 내부에서 외부 리졸버로 불필요한 탐색이 발생하지 않도록 `ndots:1`을 유지한다.\n\n## Verification\n\n10,000 sequential and parallel DNS lookups under packet stress completed with 0 timeouts and p99 resolution dropping from 5,003ms to 4.8ms.\n"
+    },
+    {
+      "rel_path": "work-logs/projects/tls-cert-rotation.md",
+      "title": "TLS Certificate Zero-Downtime Rotation",
+      "content": "---\ntitle: TLS Certificate Zero-Downtime Rotation\ntags: [tls, ssl, security, certificates]\naliases: [cert-rotation, ssl_verify_mode]\nsummary: Automated ACME TLS certificate renewal, hot reload verification, and expiry alerting.\nupdated: 2026-12-11\nstatus: active\n---\n\n# TLS Certificate Zero-Downtime Rotation\n\n## Active State\n\n- **Renewal**: ACME DNS-01 automated at 30 days remaining\n- **Reload**: graceful `SIGHUP` / Envoy SDS hot reload (zero dropped connections)\n- **Verification**: `ssl_verify_mode=CERT_REQUIRED` with TLS 1.2+ minimum\n- **HSTS**: `strict-transport-security: max-age=31536000; includeSubDomains`\n\n## Operational Goal\n\nEliminate manual certificate swaps and outage risk from expired leaf certs across edge proxies and internal mTLS services. 인증서 만료로 인한 서비스 중단을 막기 위해 자동 갱신과 무중단 리로드 절차를 정립했다.\n\n## Rotation Pipeline\n\nNew keypair and fullchain PEM are written atomically to a versioned directory, validated with `openssl verify`, symlinked into place, and hot-loaded. Old certificates remain valid during the 24-hour rollback window.\n\n```bash\nopenssl x509 -in fullchain.pem -noout -dates -checkend 2592000\nopenssl s_client -connect api.example.internal:443 -servername api.example.internal </dev/null\n```\n\n### Common Pitfalls\n\n- Deploying leaf cert without intermediate chain breaks Go/Python clients using strict `ssl_verify_mode`.\n- Forgetting to reload sidecar proxies serving stale certs from memory.\n- Clock skew causing premature `notBefore` failures on freshly booted nodes.\n\n## Alert Thresholds\n\nPrometheus blackbox exporter checks `probe_ssl_earliest_cert_expiry`: warning at 21 days, page at 7 days. 인증서 체인 검증 실패와 남은 유효 기간을 분리해서 경보를 발송한다.\n\n## Verification\n\nDry-run rotation completed across staging and canary edge nodes with 0 TLS handshake errors during 1,500 req/s synthetic traffic.\n"
+    },
+    {
+      "rel_path": "work-logs/projects/kafka-consumer-lag.md",
+      "title": "Kafka Consumer Lag Stabilization",
+      "content": "---\ntitle: Kafka Consumer Lag Stabilization\ntags: [kafka, streaming, queue, throughput]\naliases: [consumer-lag, dead_letter_topic]\nsummary: Resolving consumer rebalance storms, slow-record head-of-line blocking, and dead-letter routing.\nupdated: 2026-12-13\nstatus: active\n---\n\n# Kafka Consumer Lag Stabilization\n\n## Active State\n\n- **Assignor**: `CooperativeStickyAssignor` (incremental rebalance)\n- **Batching**: `max.poll.records=200`, `max.poll.interval.ms=300000`\n- **DLQ**: poison messages routed to `dead_letter_topic` after 3 retries\n- **Lag Alert**: > 50,000 messages for 10 consecutive minutes\n\n## Incident Context\n\nAfter a downstream API slowed down, consumer processing exceeded `max.poll.interval.ms`, kicking nodes out of the consumer group and triggering a stop-the-world rebalance storm. 카프카 컨슈머 지연이 누적되면서 리밸런싱 폭주가 발생하고 전체 처리량이 급락했다.\n\n## Fix: Incremental Rebalance & Decoupled Processing\n\nSwitched to `CooperativeStickyAssignor` so only moving partitions pause during scaling. Reduced `max.poll.records` from 1,000 to 200 and moved heavy retries onto an async retry topic + `dead_letter_topic`.\n\n```properties\npartition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStickyAssignor\nmax.poll.records=200\nmax.poll.interval.ms=300000\nsession.timeout.ms=45000\nenable.auto.commit=false\n```\n\n### Offset Commit Hygiene\n\nCommit offsets strictly after durable sink acknowledgment. Store original partition, offset, and error class in `dead_letter_topic` headers for safe replay.\n\n## Partition Sizing\n\nPartition count was increased from 6 to 24 to match peak worker parallelism while keeping key affinity intact. 파티션 수와 워커 수를 맞추고 정적 멤버십으로 불필요한 재할당을 줄였다.\n\n## Results\n\nLag drained from 1.2M records to under 500 steady-state within 18 minutes. Zero rebalance storms observed during rolling deployments.\n"
+    },
+    {
+      "rel_path": "work-logs/projects/python-gil-asyncio.md",
+      "title": "Python GIL & Asyncio Event Loop Blocking",
+      "content": "---\ntitle: Python GIL & Asyncio Event Loop Blocking\ntags: [python, asyncio, gil, concurrency]\naliases: [event-loop-lag, gil-contention]\nsummary: Eliminating event-loop stalls caused by CPU-bound parsing and blocking disk I/O in Python asyncio.\nupdated: 2026-12-15\nstatus: active\n---\n\n# Python GIL & Asyncio Event Loop Blocking\n\n## Active State\n\n- **Loop Monitor**: debug warning if callback blocks > 50ms\n- **Offload**: CPU-heavy work via `ProcessPoolExecutor`; blocking I/O via `asyncio.to_thread`\n- **Pool Limit**: `pool_timeout=10.0` for downstream HTTP clients\n- **Workers**: 1 event loop per CPU core managed by process supervisor\n\n## Symptoms\n\nHealth check `/healthz` intermittently timed out despite low overall network throughput. Latency histograms showed synchronized stalls across all coroutines. 파이썬 비동기 이벤트 루프에서 동기 파일 읽기와 무거운 JSON 파싱이 블로킹을 일으켜 전체 응답이 멈췄다.\n\n## Diagnosis\n\nEnabled `loop.set_debug(True)` and `slow_callback_duration = 0.05` in staging, revealing synchronous regex compilation and 20MB PDF parsing running directly on the loop thread while contending on the GIL.\n\n```python\nasync def parse_report_offload(payload: bytes) -> dict:\n    loop = asyncio.get_running_loop()\n    return await loop.run_in_executor(cpu_executor, parse_heavy_sync, payload)\n```\n\n### Thread vs Process Offloading\n\nI/O-bound libraries (sqlite3, legacy SDKs) run cleanly inside `asyncio.to_thread`, whereas pure-Python CPU loops need `ProcessPoolExecutor` to escape GIL contention. Avoid spawning unbounded threads under burst load.\n\n## Guardrails\n\nBound concurrent offload tasks with `asyncio.Semaphore(max_workers)` and propagate `pool_timeout` deadlines into cancellation handlers. CPU 집약 작업은 별도 프로세스 풀로 격리하여 이벤트 루프 지연을 5ms 이하로 유지한다.\n\n## Verification\n\nLoad test mixing 200 RPS lightweight pings with heavy parsing batches cut event-loop p99 stall from 840ms to 3.4ms.\n"
+    },
+    {
+      "rel_path": "work-logs/projects/ci-flakiness.md",
+      "title": "CI Test Flakiness Reduction",
+      "content": "---\ntitle: CI Test Flakiness Reduction\ntags: [ci, testing, reliability, automation]\naliases: [flaky-tests, pytest-retry]\nsummary: Eliminating nondeterministic CI failures caused by wall-clock sleeps, port collisions, and shared temp state.\nupdated: 2026-12-10\nstatus: active\n---\n\n# CI Test Flakiness Reduction\n\n## Active State\n\n- **Pass Rate**: 99.4% first-try green on main (up from 88.2%)\n- **Ports**: ephemeral OS-assigned port `0` for all local HTTP test servers\n- **Time**: deterministic fake clock replacing `time.sleep`\n- **Quarantine**: flaky-rate > 2% automatically labeled and tracked\n\n## Root Causes\n\nAudit of 90 days of CI retries showed three culprits: hardcoded localhost ports colliding across parallel workers, arbitrary `sleep(0.2)` assertions racing under CPU steal, and uncleaned environment variables leaking across modules. 지속 통합 파이프라인에서 간헐적으로 실패하는 테스트의 원인은 고정 포트 충돌과 타이밍 의존성이었다.\n\n## Engineering Standards\n\n1. Always bind sockets to `('127.0.0.1', 0)` and read back `server.server_address[1]`.\n2. Poll conditions with bounded monotonic deadlines (`wait_until(pred, timeout_s=5.0)`).\n3. Isolate filesystem state with per-test `TemporaryDirectory` and restore env vars via `addCleanup`.\n\n```python\ndef wait_until(predicate, timeout_s: float = 5.0, interval_s: float = 0.02) -> bool:\n    deadline = time.monotonic() + timeout_s\n    while time.monotonic() < deadline:\n        if predicate():\n            return True\n        time.sleep(interval_s)\n    return False\n```\n\n### Seeded Randomness\n\nPrint the random seed at test failure so fuzz/property failures reproduce deterministically on developer laptops.\n\n## Tracking & Outcomes\n\nAdded JUnit XML uploader computing rolling 14-day flake rate per test case. 테스트 격리 원칙을 적용한 뒤 CI 평균 재실행 횟수가 주당 18회에서 1회로 감소했다.\n"
+    },
+    {
+      "rel_path": "work-logs/projects/cloudflare-workers-cache.md",
+      "title": "Cloudflare Workers Edge Caching",
+      "content": "---\ntitle: Cloudflare Workers Edge Caching\ntags: [cloudflare, cdn, caching, edge]\naliases: [cache-control-immutable, workers-cache]\nsummary: Edge cache key normalization, stale-while-revalidate headers, and cache-control-immutable tuning.\nupdated: 2026-12-09\nstatus: active\n---\n\n# Cloudflare Workers Edge Caching\n\n## Active State\n\n- **Assets**: `cache-control-immutable` (`public, max-age=31536000, immutable`)\n- **API GET**: `s-maxage=60, stale-while-revalidate=300`\n- **Key Normalization**: strip `utm_*` and reorder query params before lookup\n- **Hit Ratio**: 91.8% global edge cache hit rate\n\n## Optimization Problem\n\nMarketing query parameters (`utm_source`, `fbclid`) fragmented edge cache keys, reducing hit ratio to 54% and overloading the origin database. 엣지 캐시 키에 불필요한 마케팅 파라미터가 포함되어 캐시 적중률이 크게 떨어졌다.\n\n## Worker Implementation\n\nNormalized cache keys inside the Worker before invoking `caches.default.match(key)`. Fingerprinted static bundles receive `cache-control-immutable` while personalized endpoints explicitly bypass cache with `private, no-store`.\n\n```ts\nconst url = new URL(request.url);\nfor (const k of [...url.searchParams.keys()]) {\n  if (k.startsWith('utm_') || k === 'fbclid') url.searchParams.delete(k);\n}\nurl.searchParams.sort();\n```\n\n### Bypass & Vary Pitfalls\n\nNever cache responses containing `Set-Cookie`. Keep `Vary` limited to `Accept-Encoding` so arbitrary client headers do not shatter edge locality.\n\n## Purge & Stale Strategy\n\nTagged surrogate keys enable targeted purge on content publish without flushing static assets. 정적 리소스는 불변 캐시로 유지하고 동적 응답은 짧은 재검증 주기를 둔다.\n\n## Metrics\n\nOrigin bandwidth dropped 68% and global TTFB p50 fell from 210ms to 29ms.\n\n## Operational Checklist\n\nStandard verification steps for **Cloudflare Workers Edge Caching** (cloudflare, cdn, caching, edge):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n"
+    },
+    {
+      "rel_path": "work-logs/projects/websocket-backpressure.md",
+      "title": "WebSocket Backpressure & Slow Consumers",
+      "content": "---\ntitle: WebSocket Backpressure & Slow Consumers\ntags: [websocket, streaming, backpressure, realtime]\naliases: [backpressure_high_watermark, slow-consumer]\nsummary: Preventing server OOM from slow WebSocket clients via bounded send queues and backpressure_high_watermark.\nupdated: 2026-12-08\nstatus: active\n---\n\n# WebSocket Backpressure & Slow Consumers\n\n## Active State\n\n- **High Watermark**: `backpressure_high_watermark = 262144` (256KB)\n- **Drop Policy**: coalesce telemetry frames; disconnect stale clients after 10s\n- **Heartbeat**: ping every 20s, close on missed pong > 40s\n- **Close Code**: `1008` or `1013` (Try Again Later) on overflow\n\n## Failure Mode\n\nA handful of mobile clients on congested cellular links stopped reading TCP receive windows while the fan-out broker kept buffering outbound JSON frames unboundedly. 느린 웹소켓 클라이언트에 전송 버퍼가 무한히 쌓이면서 서버 메모리 급증 장애가 발생했다.\n\n## Watermark Enforcement\n\nCheck `bufferedAmount` against `backpressure_high_watermark` before enqueueing each frame. For replaceable state updates (prices, cursors), keep only the latest snapshot per topic; for ordered streams, pause reads or close slow sockets.\n\n```python\nif ws.buffered_bytes > backpressure_high_watermark:\n    if frame.coalesceable:\n        pending_latest[frame.topic] = frame\n        continue\n    await ws.close(code=1013, reason='slow consumer backpressure')\n```\n\n### Proxy Buffering Notes\n\nDisable reverse-proxy buffering and align idle read timeouts (`keepAliveTimeout`) above the heartbeat interval so idle tabs do not flap.\n\n## Observability\n\nExpose gauges for `ws_active_connections`, `ws_buffered_bytes_p99`, and `ws_dropped_slow_consumers_total`. 느린 소비자 강제 종료 건수를 실시간으로 모니터링한다.\n\n## Verification\n\nSimulated 500 throttled clients (10KB/s) alongside 2,000 healthy clients kept server RSS flat within ±4%.\n"
+    },
+    {
+      "rel_path": "knowledge/connection-pool-sizing.md",
+      "title": "Database Connection Pool Sizing Guide",
+      "content": "---\ntitle: Database Connection Pool Sizing Guide\ntags: [database, postgres, pooling, performance]\naliases: [pool_timeout, hikaricp-sizing]\nsummary: Formula and gotchas for sizing DB connection pools, preventing pool_timeout exhaustion, and PgBouncer transaction mode.\nupdated: 2026-12-05\nstatus: active\n---\n\n# Database Connection Pool Sizing Guide\n\n## Core Principle\n\nOversized pools hurt throughput via CPU context switching and lock contention. Start near `(core_count * 2) + effective_spindle_count` per DB primary and enforce strict `max_connections` budgets across services. 데이터베이스 커넥션 풀 크기는 코어 수 기준으로 보수적으로 잡아야 한다.\n\n## Preventing pool_timeout Exhaustion\n\nSet `pool_timeout` to a tight bound (2s–5s) so overloaded requests fail fast instead of queueing indefinitely. Never hold a pooled connection across external API calls or LLM streaming requests.\n\n```python\nengine = create_engine(\n    DATABASE_URL,\n    pool_size=12,\n    max_overflow=6,\n    pool_timeout=3.0,\n    pool_pre_ping=True,\n    pool_recycle=1800,\n)\n```\n\n### PgBouncer Transaction Mode Caveats\n\nWhen using PgBouncer transaction pooling, disable unnamed server-side prepared statements or configure client drivers properly. Session-scoped `SET` variables and advisory locks do not persist across transactions.\n\n## Monitoring Signals\n\nTrack `pool_checked_out`, `pool_wait_queue_len`, and `pool_timeout` counter spikes. When queue wait rises while DB CPU stays under 40%, look for slow queries or unindexed joins rather than bumping `max_connections`.\n\n## Quick Checklist\n\n- Separate OLTP request pool from batch analytics pool.\n- Verify graceful shutdown drains checked-out connections cleanly.\n- Test `pool_pre_ping` overhead against TCP keepalive tuning. 커넥션 반환 누락 여부를 스테이징 부하 테스트에서 반드시 확인한다.\n"
+    },
+    {
+      "rel_path": "knowledge/circuit-breaker-pattern.md",
+      "title": "Circuit Breaker & Retry Budget Design",
+      "content": "---\ntitle: Circuit Breaker & Retry Budget Design\ntags: [resilience, microservices, retries, architecture]\naliases: [circuit-breaker-threshold, retry-storm]\nsummary: Configuring circuit-breaker-threshold, half-open probes, and retry budgets to stop cascading outages.\nupdated: 2026-12-04\nstatus: active\n---\n\n# Circuit Breaker & Retry Budget Design\n\n## State Machine\n\nA circuit breaker transitions between `CLOSED`, `OPEN`, and `HALF_OPEN`. Trip open when error rate exceeds `circuit-breaker-threshold` (default 50% across minimum 20 requests in a 30s sliding window). 서킷 브레이커 임계치를 설정해 장애 전파를 차단한다.\n\n## Retry Amplification Danger\n\nRetrying blindly across 3 service hops turns a single failure into `3^3 = 27x` load against a struggling downstream. Cap total retries with a per-client retry budget (e.g., max 10% extra traffic) and apply full-jitter `retryBackoffMs`.\n\n```yaml\ncircuit_breaker:\n  failure_rate_threshold: 0.50\n  minimum_calls: 20\n  open_wait_seconds: 15\n  half_open_permitted_calls: 5\n```\n\n### Idempotency Requirement\n\nRetry only idempotent operations (`GET`, `PUT`, `DELETE`) or `POST` requests carrying an explicit `Idempotency-Key`. Timeout errors do not prove the server aborted work.\n\n## Fallback Design\n\nReturn stale cached data, degraded partial UI, or explicit `503 Service Unavailable` with `Retry-After`. Never silently return empty `200 OK` arrays during downstream outages. 장애 시 빈 응답 대신 명확한 폴백 상태를 반환해야 한다.\n\n## Operational Checklist\n\nStandard verification steps for **Circuit Breaker & Retry Budget Design** (resilience, microservices, retries, architecture):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n"
+    },
+    {
+      "rel_path": "knowledge/grpc-keepalive-tuning.md",
+      "title": "gRPC Keepalive & Graceful Shutdown",
+      "content": "---\ntitle: gRPC Keepalive & Graceful Shutdown\ntags: [grpc, http2, networking, timeouts]\naliases: [keepAliveTimeout, gracefulShutdownSec]\nsummary: HTTP/2 ping frames, keepAliveTimeout alignment, and zero-drop gracefulShutdownSec rollout tuning.\nupdated: 2026-12-03\nstatus: active\n---\n\n# gRPC Keepalive & Graceful Shutdown\n\n## Why HTTP/2 Connections Stick\n\ngRPC multiplexes all RPCs over a single persistent TCP connection. Without client-side periodic re-resolution or server `max_connection_age`, newly scaled pods receive zero traffic while old pods saturate. 장시간 연결이 고정되면 스케일 아웃 후 부하가 불균형해진다.\n\n## Recommended Server Settings\n\nAlign `keepAliveTimeout` and `gracefulShutdownSec` with Kubernetes `terminationGracePeriodSeconds` so in-flight RPCs complete cleanly while new traffic drains away.\n\n```yaml\ngrpc:\n  keepAliveTimeSec: 60\n  keepAliveTimeout: 20\n  maxConnectionAgeSec: 300\n  maxConnectionAgeGraceSec: 30\n  gracefulShutdownSec: 25\n```\n\n### Avoid ENHANCE_YOUR_CALM\n\nAggressive client pings faster than server `min_time` policy trigger `GOAWAY ENHANCE_YOUR_CALM` disconnects. Keep client and server keepalive policies documented together.\n\n## Load Balancer Compatibility\n\nConfigure Layer-7 proxies (Envoy/ALB) with HTTP/2 backend health checks and ensure `preStop` sleep gives kube-proxy/endpoints time to remove terminating pod IPs.\n\n## Operational Checklist\n\nStandard verification steps for **gRPC Keepalive & Graceful Shutdown** (grpc, http2, networking, timeouts):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n"
+    },
+    {
+      "rel_path": "knowledge/http-security-headers.md",
+      "title": "HTTP Security Headers Baseline",
+      "content": "---\ntitle: HTTP Security Headers Baseline\ntags: [security, http, headers, web]\naliases: [csp-baseline, hsts-config]\nsummary: Production defaults for HSTS, CSP nonces, X-Content-Type-Options, and CORS allowlists.\nupdated: 2026-12-02\nstatus: active\n---\n\n# HTTP Security Headers Baseline\n\n## Essential Response Headers\n\nEvery browser-facing endpoint sets `strict-transport-security`, `x-content-type-options: nosniff`, `referrer-policy: strict-origin-when-cross-origin`, and a minimal `permissions-policy`. 웹 애플리케이션 보안 헤더 기본값을 전역 미들웨어로 강제한다.\n\n## Content Security Policy Rollout\n\nStart in `Content-Security-Policy-Report-Only` mode before enforcing. Use cryptographic nonces per request rather than `unsafe-inline` for script tags.\n\n```http\nStrict-Transport-Security: max-age=31536000; includeSubDomains\nX-Content-Type-Options: nosniff\nReferrer-Policy: strict-origin-when-cross-origin\nX-Frame-Options: DENY\n```\n\n### CORS Pitfalls\n\nNever combine `Access-Control-Allow-Credentials: true` with wildcard `*` or blindly reflect arbitrary `Origin` headers. Validate exact origin tuples (`scheme`, `host`, `port`) against an explicit allowlist.\n\n## Verification\n\nAutomated smoke test verifies required headers exist on HTML, JSON error responses, and static asset routes after every deploy.\n\n## Operational Checklist\n\nStandard verification steps for **HTTP Security Headers Baseline** (security, http, headers, web):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n"
+    },
+    {
+      "rel_path": "knowledge/fts5-korean-tokenization.md",
+      "title": "SQLite FTS5 Korean Tokenization Notes",
+      "content": "---\ntitle: SQLite FTS5 Korean Tokenization Notes\ntags: [sqlite, fts5, korean, search]\naliases: [ko-hybrid-tokenizer, bigram-search]\nsummary: Why vanilla unicode61 misses Korean particles and camelCase symbols, and how particle stripping + 2-grams fix recall.\nupdated: 2026-12-20\nstatus: active\n---\n\n# SQLite FTS5 Korean Tokenization Notes\n\n## Problem with Default unicode61\n\nSQLite FTS5 `unicode61` splits on whitespace and punctuation, leaving Korean postpositions (`은/는/이/가/을/를/에서/으로`) fused to stems. Searching `캐시에서` fails to match documents containing `캐시`. 한국어 조사와 어미가 붙은 검색어는 기본 토크나이저에서 매칭되지 않는다.\n\n## Hybrid Tokenization Strategy\n\nAt both index and query time, normalize Unicode to NFC (preventing macOS NFD mismatch), split `camelCase` identifiers, strip common trailing particles when stem length >= 2, and emit overlapping Hangul 2-grams.\n\n- Input: `레디스의 메모리에서`\n- Tokens: `레디스의 레디스 레디 디스 디의 메모리에서 메모리 메모 모리 리에 에서`\n\n### Tradeoff: Precision vs Recall\n\nOverlapping bigrams raise recall on compound Korean nouns like `메모리부족` vs `메모리 부족`, while requiring all bigrams in `strict_fts` keeps false positives low. Pair with BM25 column weights favoring title, aliases, and tags.\n\n## Maintenance & Size\n\nStore raw source Markdown outside SQLite as the single source of truth so tokenizer upgrades simply run a fast rebuild into `.local-md-rag/index.db`. 색인 크기는 원본 텍스트의 약 1.8~2.5배 수준으로 유지된다.\n\n## Operational Checklist\n\nStandard verification steps for **SQLite FTS5 Korean Tokenization Notes** (sqlite, fts5, korean, search):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n"
+    },
+    {
+      "rel_path": "knowledge/vector-float16-quantization.md",
+      "title": "Float16 Vector Compression & Cosine Scan",
+      "content": "---\ntitle: Float16 Vector Compression & Cosine Scan\ntags: [embeddings, vectors, float16, rag]\naliases: [f16-quantization, cosine-similarity]\nsummary: Halving embedding storage via IEEE 754 float16 packing and brute-force dot-product scaling characteristics.\nupdated: 2026-12-19\nstatus: active\n---\n\n# Float16 Vector Compression & Cosine Scan\n\n## Why Float16 for Local Vaults\n\nPre-normalizing vectors to unit L2 norm turns cosine similarity into a plain dot product and lets us pack 384-dim vectors as 768 bytes (`<384e`) instead of 1,536 bytes in float32. 로컬 벡터 저장 시 float16 양자화로 디스크와 메모리 사용량을 절반으로 줄인다.\n\n## Accuracy Impact\n\nFor dense embedding models, IEEE 754 float16 preserves cosine ranking correlation above 0.9998 compared to float32 while cutting SQLite BLOB size and I/O bandwidth in half.\n\n### Exact Scan Scaling Envelope\n\nA 5,000-note vault averages ~15,000 chunks (~11.5MB packed float16 at 384 dims). With `numpy` matrix multiplication (`mat @ q`), 15k chunks scan in a few milliseconds; pure-Python `struct.unpack` takes tens to hundreds of milliseconds — fast enough for rare rescue fallback, clearly slower for unconditional scans.\n\n```python\nvec_bytes = struct.pack(f'<{len(normed)}e', *normed)\n```\n\n## When to Upgrade Beyond Exact Scan\n\nConsider HNSW/IVF or sqlite-vec once chunk count consistently exceeds 100,000 rows without pre-filtering by tier, folder, or domain category.\n\n## Operational Checklist\n\nStandard verification steps for **Float16 Vector Compression & Cosine Scan** (embeddings, vectors, float16, rag):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n"
+    },
+    {
+      "rel_path": "knowledge/structured-logging-trace.md",
+      "title": "Structured Logging & Trace Propagation",
+      "content": "---\ntitle: Structured Logging & Trace Propagation\ntags: [observability, logging, tracing, opentelemetry]\naliases: [correlation-id, json-logs]\nsummary: Consistent JSON log schemas, W3C traceparent propagation, and PII redaction rules.\nupdated: 2026-11-28\nstatus: active\n---\n\n# Structured Logging & Trace Propagation\n\n## Schema Fields\n\nEmit single-line JSON containing `ts`, `level`, `service`, `env`, `trace_id`, `span_id`, `event`, and `elapsed_ms`. Avoid embedding multi-line stack traces or dynamic values inside the `event` key. 구조화 로그 필드를 통일해 장애 분석 검색 속도를 높인다.\n\n## Context Propagation\n\nPropagate W3C `traceparent` across HTTP, gRPC, and Kafka headers. Workers consume the header into contextvars before logging.\n\n### Redaction Rules\n\nStrip `Authorization`, `Cookie`, `api_key`, `pkce-verifier`, and email/phone fields at the logger processor layer before serialization. Never rely solely on individual developers remembering not to log secrets.\n\n## Cardinality Discipline\n\nKeep metric labels low-cardinality (route template, status class, tier); high-cardinality identifiers (`user_id`, `request_id`) belong strictly in structured logs and traces.\n\n## Operational Checklist\n\nStandard verification steps for **Structured Logging & Trace Propagation** (observability, logging, tracing, opentelemetry):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "knowledge/linux-systemd-hardening.md",
+      "title": "Systemd Service Sandboxing Checklist",
+      "content": "---\ntitle: Systemd Service Sandboxing Checklist\ntags: [linux, systemd, security, ops]\naliases: [systemd-hardening, protectsystem]\nsummary: Practical systemd unit directives for least-privilege local daemons without breaking legitimate I/O.\nupdated: 2026-11-27\nstatus: active\n---\n\n# Systemd Service Sandboxing Checklist\n\n## Baseline Directives\n\nApply `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict`, and `ProtectHome=read-only` to background services. Grant write access explicitly via `StateDirectory=` or `ReadWritePaths=`. 리눅스 데몬 서비스는 최소 권한 샌드박스 옵션을 기본 적용한다.\n\n## Example Unit Snippet\n\n```ini\n[Service]\nDynamicUser=yes\nStateDirectory=my-service\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectKernelTunables=true\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n```\n\n### Audit Command\n\nRun `systemd-analyze security <unit>.service` to score exposure from 0 (safe) to 10 (exposed). Target under 3.0 for internet-reachable daemons and under 5.0 for internal tools.\n\n## Gotchas\n\nRestricting `MemoryDenyWriteExecute=true` breaks JIT runtimes (Node/V8, some Python ctypes extensions). Validate with staging traffic before pinning.\n\n## Operational Checklist\n\nStandard verification steps for **Systemd Service Sandboxing Checklist** (linux, systemd, security, ops):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "knowledge/git-bisect-automation.md",
+      "title": "Automated Git Bisect Workflows",
+      "content": "---\ntitle: Automated Git Bisect Workflows\ntags: [git, debugging, automation, dev]\naliases: [git-bisect-run, regression-hunt]\nsummary: Finding regression commits in minutes with git bisect run and exit code 125 skipping.\nupdated: 2026-11-25\nstatus: active\n---\n\n# Automated Git Bisect Workflows\n\n## Fast Regression Pinpointing\n\nBinary search over 1,000 commits takes only 10 test runs. Supply a deterministic shell script to `git bisect run` returning `0` (good), `1` (bad), or `125` (unbuildable/skip). 회귀 버그 원인을 찾을 때 자동 이진 탐색으로 수 분 내 커밋을 특정한다.\n\n## Usage Example\n\n```bash\ngit bisect start HEAD v0.1.0\ngit bisect run python3 -m unittest tests/test_regression.py\n# when finished:\ngit bisect reset\n```\n\n### Keeping Bisect Fast\n\nRun only the narrowest unit test rather than full suite. Use `git worktree` if you need to inspect production code simultaneously without disturbing bisect state.\n\n## Common Trap\n\nExit code `128+` aborts bisect immediately. Wrap build failures explicitly to return `125` so transient broken commits are skipped cleanly.\n\n## Operational Checklist\n\nStandard verification steps for **Automated Git Bisect Workflows** (git, debugging, automation, dev):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "knowledge/nginx-rate-limiting.md",
+      "title": "Nginx Leaky Bucket Rate Limiting",
+      "content": "---\ntitle: Nginx Leaky Bucket Rate Limiting\ntags: [nginx, ratelimit, proxy, security]\naliases: [limit_req_zone, burst-nodelay]\nsummary: Tuning limit_req_zone burst and nodelay parameters to protect APIs without blocking legitimate bursts.\nupdated: 2026-11-24\nstatus: active\n---\n\n# Nginx Leaky Bucket Rate Limiting\n\n## Rate Limit Algorithm\n\nNginx `limit_req` uses a leaky bucket algorithm. Setting `rate=10r/s` without `burst` immediately rejects concurrent page asset fetches with `503`. Always pair `burst` with `nodelay` for interactive APIs. 엔진엑스 요청 제한은 버스트 허용량을 함께 설정해야 정상 트래픽 오탐을 줄일 수 있다.\n\n## Configuration Snippet\n\n```nginx\nlimit_req_zone $binary_remote_addr zone=api_per_ip:10m rate=10r/s;\nlimit_req_status 429;\n\nlocation /api/ {\n    limit_req zone=api_per_ip burst=20 nodelay;\n    proxy_pass http://backend;\n}\n```\n\n### Behind CDN / Proxy\n\nConfigure `set_real_ip_from` and `real_ip_header CF-Connecting-IP` (or `X-Forwarded-For`) so rate limiting keys on client IP rather than the upstream load balancer IP.\n\n## Response Status\n\nReturn HTTP `429 Too Many Requests` with a `Retry-After` header instead of default `503`, making client backoff behavior unambiguous.\n\n## Operational Checklist\n\nStandard verification steps for **Nginx Leaky Bucket Rate Limiting** (nginx, ratelimit, proxy, security):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "knowledge/s3-multipart-uploads.md",
+      "title": "Object Storage Multipart Upload Hygiene",
+      "content": "---\ntitle: Object Storage Multipart Upload Hygiene\ntags: [storage, s3, cloud, reliability]\naliases: [multipart-abort, etag-checksum]\nsummary: Preventing orphaned multipart storage billing and verifying SHA-256 integrity on large uploads.\nupdated: 2026-11-22\nstatus: active\n---\n\n# Object Storage Multipart Upload Hygiene\n\n## Hidden Storage Cost\n\nAborted client uploads leave incomplete multipart chunks billed invisibly forever unless a lifecycle rule cleans them up. Always add an `AbortIncompleteMultipartUpload` rule set to 7 days. 미완료 멀티파트 업로드 조각은 수명주기 규칙으로 자동 정리해야 한다.\n\n## Checksum Verification\n\nPass `ChecksumAlgorithm='SHA256'` when initiating uploads rather than relying on multipart `ETag` (which is an MD5-of-MD5s, not the object's true hash).\n\n### Part Size & Retries\n\nKeep parts between 16MB and 64MB so individual chunk retries stay fast on flaky networks while respecting the 10,000-part limit for huge archives.\n\n## Lifecycle Rule Example\n\n```json\n{\"Rules\":[{\"ID\":\"abort-stale-mpu\",\"Status\":\"Enabled\",\"Filter\":{},\"AbortIncompleteMultipartUpload\":{\"DaysAfterInitiation\":7}}]}\n```\n\n## Operational Checklist\n\nStandard verification steps for **Object Storage Multipart Upload Hygiene** (storage, s3, cloud, reliability):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "knowledge/macos-nfc-unicode-paths.md",
+      "title": "macOS NFD vs Linux NFC Path Normalization",
+      "content": "---\ntitle: macOS NFD vs Linux NFC Path Normalization\ntags: [macos, unicode, hangul, crossplatform]\naliases: [nfc-normalization, nfd-bug]\nsummary: Fixing broken Korean filename lookups and duplicate index rows between macOS APFS (NFD) and Linux/Windows (NFC).\nupdated: 2026-12-06\nstatus: active\n---\n\n# macOS NFD vs Linux NFC Path Normalization\n\n## The Bug\n\nmacOS APFS decomposes Hangul filenames into Jamo sequences (NFD), whereas Linux, Windows, and Git typically store precomposed NFC strings. String equality `'검색' == unicodedata.normalize('NFD', '검색')` evaluates to `False`! 맥OS와 리눅스 간 한글 파일명 정규화 방식 차이로 검색 누락과 중복 색인이 발생한다.\n\n## Fix: Normalize at Every Boundary\n\nApply `unicodedata.normalize('NFC', text)` when walking directories, parsing frontmatter, keying SQLite rows, and accepting search queries.\n\n```python\ndef norm_nfc(text: str) -> str:\n    return unicodedata.normalize('NFC', text or '')\n```\n\n### Symptoms When Missing\n\n- Duplicate rows in SQLite `notes_meta` for the exact same note.\n- Broken `[[wikilink]]` checks reporting valid Korean notes as missing.\n- Case-insensitive directory exclusions failing on accented or Hangul folder names.\n\n## Testing\n\nAdd explicit unit tests passing both `NFC` and `NFD` variants of identical Korean paths and queries, verifying canonical single-row storage.\n\n## Operational Checklist\n\nStandard verification steps for **macOS NFD vs Linux NFC Path Normalization** (macos, unicode, hangul, crossplatform):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n"
+    },
+    {
+      "rel_path": "knowledge/zero-dep-mcp-stdio.md",
+      "title": "Zero-Dependency Stdio MCP Server Design",
+      "content": "---\ntitle: Zero-Dependency Stdio MCP Server Design\ntags: [mcp, jsonrpc, agents, python]\naliases: [stdio-mcp, json-rpc-framing]\nsummary: Building clean newline-delimited JSON-RPC 2.0 MCP servers with zero stderr/stdout contamination.\nupdated: 2026-12-07\nstatus: active\n---\n\n# Zero-Dependency Stdio MCP Server Design\n\n## Protocol Framing Rule\n\nOn stdio MCP transports, `stdout` belongs exclusively to newline-delimited JSON-RPC 2.0 messages. Any stray `print()` call, warning, or progress bar corrupts framing and crashes clients. 표준 입출력 MCP 서버에서는 모든 진단 로그를 반드시 `stderr`로 보내야 한다.\n\n## Core Method Checklist\n\n- `initialize`: negotiate supported protocol version (`2024-11-05` / `2025-03-26`).\n- `tools/list`: return clean JSON Schema specs with explicit `required` arrays.\n- `tools/call`: return `content: [{type: 'text', text: ...}]` and `isError` boolean.\n- `notifications/initialized`: no response emitted.\n\n### Safety & Limits\n\nClamp numeric parameters like `limit` (`max(1, min(100, val))`), keep database connections short-lived or read-only when appropriate, and disable interactive prompts.\n\n## Debugging Tip\n\nPipe synthetic JSON-RPC requests via `python3 -m local_md_rag.mcp_server < req.jsonl` and validate every output line parses strictly with `json.loads()`.\n\n## Operational Checklist\n\nStandard verification steps for **Zero-Dependency Stdio MCP Server Design** (mcp, jsonrpc, agents, python):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n"
+    },
+    {
+      "rel_path": "knowledge/backup-restore-drills.md",
+      "title": "SQLite & Markdown Backup Restore Drills",
+      "content": "---\ntitle: SQLite & Markdown Backup Restore Drills\ntags: [backup, sqlite, recovery, ops]\naliases: [vacuum-into, restore-drill]\nsummary: Why untested backups fail and how to automate atomic SQLite VACUUM INTO snapshots with integrity checks.\nupdated: 2026-11-29\nstatus: active\n---\n\n# SQLite & Markdown Backup Restore Drills\n\n## Snapshot Safely\n\nNever `cp` a live SQLite database while WAL writes are active — copy mismatch between `.db` and `-wal` yields corruption. Use SQLite's online backup API or `VACUUM INTO 'backup.db'`. 운영 중인 SQLite DB는 단순 복사 대신 온라인 백업 API로 스냅샷을 떠야 한다.\n\n## Restore Verification Script\n\n```bash\nsqlite3 index.db \"VACUUM INTO 'backup-snapshot.db';\"\nsqlite3 backup-snapshot.db \"PRAGMA integrity_check;\"\n```\n\n### Retention & 3-2-1 Rule\n\nKeep 7 daily, 4 weekly, and 3 monthly snapshots. Remember Markdown notes are canonical while derived search indexes can always be rebuilt from disk.\n\n## Drill Cadence\n\nRun automated restore drills quarterly into an isolated temp directory, asserting expected row counts, checksums, and non-zero query hits.\n\n## Operational Checklist\n\nStandard verification steps for **SQLite & Markdown Backup Restore Drills** (backup, sqlite, recovery, ops):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "projects/search-api-gateway.md",
+      "title": "Search API Gateway Architecture",
+      "content": "---\ntitle: Search API Gateway Architecture\ntags: [gateway, api, search, architecture]\naliases: [syncIntervalMs, api-gateway]\nsummary: Architecture overview for the local search gateway covering syncIntervalMs caching, auth middleware, and rate limits.\nupdated: 2026-12-18\nstatus: active\n---\n\n# Search API Gateway Architecture\n\n## Overview\n\nLightweight HTTP/MCP gateway fronting local Markdown vaults for IDE assistants and web dashboard clients. Supports offline FTS5 search and optional loopback embedding acceleration. 검색 API 게이트웨이는 로컬 마크다운 저장소와 에이전트 클라이언트를 연결한다.\n\n## Sync Cadence & Cache\n\nIncremental index checks are throttled via `syncIntervalMs` (default 10,000ms TTL) so rapid sequential queries skip full directory walks while newly saved notes appear within seconds.\n\n- `syncIntervalMs`: `10000` (tunable via `auto_sync_ttl`)\n- `embedTimeoutMs`: `950` (fast fail to FTS5 offline)\n\n### Access Control\n\nBinds exclusively to `127.0.0.1` by default. Mutating endpoints require Origin validation and CSRF protection token headers; private vault directories remain unconditionally excluded.\n\n## Failure Isolation\n\nIf the optional embedding server goes offline or exceeds timeout, queries degrade gracefully to offline bilingual FTS5 without returning HTTP 500.\n\n## Operational Checklist\n\nStandard verification steps for **Search API Gateway Architecture** (gateway, api, search, architecture):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n"
+    },
+    {
+      "rel_path": "projects/markdown-linter-cli.md",
+      "title": "Markdown Vault Linter CLI",
+      "content": "---\ntitle: Markdown Vault Linter CLI\ntags: [markdown, linter, cli, docs]\naliases: [broken-wikilinks, vault-audit]\nsummary: Read-only hygiene checks for orphan notes, broken wikilinks, oversized logs, and heading hierarchy.\nupdated: 2026-12-01\nstatus: active\n---\n\n# Markdown Vault Linter CLI\n\n## Scope\n\nScans vault Markdown files in read-only mode to surface orphan notes, broken `[[wikilink]]` targets, missing YAML frontmatter, and worklogs exceeding rotation thresholds. 볼트 위생 점검 도구는 깨진 위키링크와 고아 노트를 자동으로 찾아낸다.\n\n## Ruleset\n\n- Flag notes with zero inbound and zero outbound links.\n- Check `work-logs/projects/*.md` size against `maxActiveBytes` (default 35KB).\n- Verify private folders are never reported or indexed.\n\n### CI Integration\n\nExits non-zero when broken links exceed configured baseline, enabling pre-commit or GitHub Actions enforcement without modifying notes automatically.\n\n## Performance\n\nProcesses 5,000 markdown notes in under 2 seconds using streaming regex scanning and NFC path lookup sets.\n\n## Operational Checklist\n\nStandard verification steps for **Markdown Vault Linter CLI** (markdown, linter, cli, docs):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "projects/telemetry-collector.md",
+      "title": "Local Query Telemetry Collector",
+      "content": "---\ntitle: Local Query Telemetry Collector\ntags: [telemetry, analytics, sqlite, privacy]\naliases: [query_log, zero-hit-tracking]\nsummary: Sliding-cap local query telemetry for tracking zero-hit rates, p95 latency, and popular notes with zero external upload.\nupdated: 2026-12-04\nstatus: active\n---\n\n# Local Query Telemetry Collector\n\n## Privacy Guarantee\n\nAll telemetry lives locally inside `.local-md-rag/index.db` (`query_log` table, capped at 2,000 rows). Zero outbound network calls; disabled globally with `MD_RAG_NO_LOG=1`. 검색 사용 통계는 외부 전송 없이 로컬 DB에만 순환 보관된다.\n\n## Tracked Metrics\n\n- `zero_hit_rate_pct`: detects missing vocabulary or synonym gaps.\n- `p95_elapsed_ms`: watches search latency regressions.\n- `top_notes` and `by_source` (`cli`, `mcp`, `web_ui`).\n\n### Tuning Workflow\n\nReview top zero-hit queries monthly to add legitimate synonym pairs or restructure buried documentation headings.\n\n## Operational Checklist\n\nStandard verification steps for **Local Query Telemetry Collector** (telemetry, analytics, sqlite, privacy):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "projects/auto-rotate-worklog.md",
+      "title": "2-Tier Auto-Rotating Worklog System",
+      "content": "---\ntitle: 2-Tier Auto-Rotating Worklog System\ntags: [worklog, memory, rotation, agents]\naliases: [two-tier-rotation, active-state]\nsummary: Keeping AI agent memory files compact with Newest-First entries, ## Active State upserts, and _prev.md archival.\nupdated: 2026-12-15\nstatus: active\n---\n\n# 2-Tier Auto-Rotating Worklog System\n\n## Design Goal\n\nUnbounded append-only logs blow up LLM context windows. Every active project worklog keeps a concise `## Active State` pinned at the top followed by newest-first `### YYYY-MM-DD` entries. 작업 로그를 최신순으로 유지하고 오래된 항목을 자동 아카이브해 컨텍스트를 절약한다.\n\n## Rotation Mechanics\n\n- **Tier 1 (`_prev.md`)**: entries beyond `max_entries` (default 15) or byte cap demote safely to `work-logs/archive/<slug>_prev.md`.\n- **Tier 2 (`_prev_YYYYMM.md`)**: when `_prev.md` grows too large, oldest blocks roll into monthly snapshots.\n- Cross-platform file locking (`fcntl` / `msvcrt`) prevents lost writes from parallel agents.\n\n### State Upserts\n\nUse `state_add` to update `- **Key**: value` bullets in place rather than appending conflicting status lines.\n\n## Operational Checklist\n\nStandard verification steps for **2-Tier Auto-Rotating Worklog System** (worklog, memory, rotation, agents):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "projects/hybrid-reranker-eval.md",
+      "title": "Hybrid FTS5 + Vector Reranker Experiment",
+      "content": "---\ntitle: Hybrid FTS5 + Vector Reranker Experiment\ntags: [reranker, hybrid, search, benchmark]\naliases: [rrf-fusion, semantic-rescue]\nsummary: Evaluation notes comparing RRF fusion weights, weak-FTS rescue triggers, and latency tradeoffs.\nupdated: 2026-12-12\nstatus: active\n---\n\n# Hybrid FTS5 + Vector Reranker Experiment\n\n## Experiment Setup\n\nEvaluated pure offline FTS5 KO-Hybrid against selective semantic rescue (triggered only when FTS top-1 score < 28 or coverage ratio < 0.65). 하이브리드 검색에서 FTS가 강할 때는 벡터 호출을 생략해 지연 시간을 크게 단축했다.\n\n## Key Findings\n\n- Exact identifier and particle-inflected keyword queries resolve in < 10ms via FTS5 alone.\n- Conceptual paraphrase queries without shared keywords benefit strongly from float16 semantic rescue.\n- Reciprocal rank fusion (`1 / (1 + 0.35 * rank)`) stabilizes blended scoring across disparate BM25 vs cosine scales.\n\n### Next Steps\n\nExpand bilingual benchmark set and measure pure-Python vs numpy float16 scan crossover point across 1k and 5k note scales.\n\n## Operational Checklist\n\nStandard verification steps for **Hybrid FTS5 + Vector Reranker Experiment** (reranker, hybrid, search, benchmark):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "projects/web-graph-visualizer.md",
+      "title": "Interactive Knowledge Graph Visualizer",
+      "content": "---\ntitle: Interactive Knowledge Graph Visualizer\ntags: [graph, ui, wikilinks, visualization]\naliases: [force-directed-graph, webgl-canvas]\nsummary: Rendering vault wikilinks, backlinks, and tier clusters cleanly in a zero-build static web UI.\nupdated: 2026-12-06\nstatus: active\n---\n\n# Interactive Knowledge Graph Visualizer\n\n## Architecture\n\nLightweight local HTTP server serves static HTML/JS/CSS assets with zero bundler or npm dependency. Backend builds adjacency list from NFC-normalized `[[wikilink]]` targets and folder tiers. 번들러 없이 정적 파일만으로 동작하는 지식 그래프 뷰어를 제공한다.\n\n## Performance Optimizations\n\n- Cap physics simulation iterations on initial load.\n- Cluster archive nodes dimmed by default.\n- Filter subgraph around selected note (`depth=2`) for large vaults.\n\n### Security\n\nStrict `Content-Security-Policy` headers, HTML escaping for all note titles/snippets, and loopback-only binding.\n\n## Operational Checklist\n\nStandard verification steps for **Interactive Knowledge Graph Visualizer** (graph, ui, wikilinks, visualization):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "moc/database-moc.md",
+      "title": "Database Engineering MOC",
+      "content": "---\ntitle: Database Engineering MOC\ntags: [moc, database, index]\naliases: [db-moc, database-index]\nsummary: Map of content indexing SQLite WAL, PostgreSQL deadlocks, connection pooling, and backup runbooks.\nupdated: 2026-12-18\nstatus: active\n---\n\n# Database Engineering MOC\n\n## Active State\n\nCentral index for relational and embedded database guides across production services. 데이터베이스 성능, 잠금, 백업 관련 문서를 한곳에서 연결한다.\n\n## Core Guides\n\n- [[work-logs/projects/sqlite-wal|SQLite WAL Checkpoint Tuning]]\n- [[work-logs/projects/postgres-deadlock|PostgreSQL Deadlock Resolution]]\n- [[knowledge/connection-pool-sizing|Database Connection Pool Sizing Guide]]\n- [[knowledge/backup-restore-drills|SQLite & Markdown Backup Restore Drills]]\n\n## Quick Triage Rules\n\n- Disk growth in `-wal`: inspect long-running read snapshots and `wal_autocheckpoint`.\n- `40P01` deadlocks: enforce canonical ascending row lock ordering.\n- `pool_timeout`: hunt slow queries before raising `max_connections`.\n\n## Operational Checklist\n\nStandard verification steps for **Database Engineering MOC** (moc, database, index):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "moc/security-auth-moc.md",
+      "title": "Security & Authentication MOC",
+      "content": "---\ntitle: Security & Authentication MOC\ntags: [moc, security, auth, index]\naliases: [security-moc, auth-index]\nsummary: Map of content covering OAuth PKCE, TLS rotation, HTTP security headers, and systemd sandboxing.\nupdated: 2026-12-14\nstatus: active\n---\n\n# Security & Authentication MOC\n\n## Active State\n\nCurated security baselines and incident prevention guides. 인증, 암호화 통신, 보안 헤더, 샌드박스 체크리스트 허브 문서.\n\n## Linked Runbooks\n\n- [[work-logs/projects/oauth-pkce-refresh|OAuth PKCE Refresh Token Rotation]]\n- [[work-logs/projects/tls-cert-rotation|TLS Certificate Zero-Downtime Rotation]]\n- [[knowledge/http-security-headers|HTTP Security Headers Baseline]]\n- [[knowledge/linux-systemd-hardening|Systemd Service Sandboxing Checklist]]\n\n## Non-Negotiable Rules\n\nHard-exclude private vault directories from all indexes, redact tokens from structured logs, and enforce `ssl_verify_mode=CERT_REQUIRED`.\n\n## Operational Checklist\n\nStandard verification steps for **Security & Authentication MOC** (moc, security, auth, index):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "moc/reliability-ops-moc.md",
+      "title": "Reliability & Operations MOC",
+      "content": "---\ntitle: Reliability & Operations MOC\ntags: [moc, reliability, ops, index]\naliases: [sre-moc, ops-index]\nsummary: Map of content linking Kubernetes OOMKilled, Kafka lag, circuit breakers, and WebSocket backpressure runbooks.\nupdated: 2026-12-19\nstatus: active\n---\n\n# Reliability & Operations MOC\n\n## Active State\n\nOn-call triage entry point for latency, OOM, queue lag, and cascading failures. 장애 대응 및 시스템 안정성 런북 통합 인덱스.\n\n## Incident Playbooks\n\n- [[work-logs/projects/k8s-oomkill|Kubernetes OOMKilled Mitigation]]\n- [[work-logs/projects/kafka-consumer-lag|Kafka Consumer Lag Stabilization]]\n- [[work-logs/projects/websocket-backpressure|WebSocket Backpressure & Slow Consumers]]\n- [[knowledge/circuit-breaker-pattern|Circuit Breaker & Retry Budget Design]]\n\n## Escalation Principle\n\nStop retry storms first, shed non-critical load via watermarks/breakers, then capture heap/trace evidence before restarting.\n\n## Operational Checklist\n\nStandard verification steps for **Reliability & Operations MOC** (moc, reliability, ops, index):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "moc/search-rag-moc.md",
+      "title": "Local Search & RAG Engineering MOC",
+      "content": "---\ntitle: Local Search & RAG Engineering MOC\ntags: [moc, search, rag, index]\naliases: [rag-moc, search-index]\nsummary: Map of content connecting bilingual FTS5 tokenization, float16 vector compression, and MCP server specs.\nupdated: 2026-12-20\nstatus: active\n---\n\n# Local Search & RAG Engineering MOC\n\n## Active State\n\nDesign docs and evaluation logs for zero-dependency bilingual Markdown retrieval. 한국어·영어 하이브리드 검색 및 로컬 RAG 설계 문서 모음.\n\n## Key Notes\n\n- [[knowledge/fts5-korean-tokenization|SQLite FTS5 Korean Tokenization Notes]]\n- [[knowledge/vector-float16-quantization|Float16 Vector Compression & Cosine Scan]]\n- [[knowledge/zero-dep-mcp-stdio|Zero-Dependency Stdio MCP Server Design]]\n- [[projects/hybrid-reranker-eval|Hybrid FTS5 + Vector Reranker Experiment]]\n\n## Principles\n\nCanonical Markdown stays plain text on disk; SQLite index is strictly derived and safely rebuildable.\n\n## Operational Checklist\n\nStandard verification steps for **Local Search & RAG Engineering MOC** (moc, search, rag, index):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "work-logs/archive/legacy-memcached-migration.md",
+      "title": "Legacy Memcached to Redis Migration (Archived)",
+      "content": "---\ntitle: Legacy Memcached to Redis Migration (Archived)\ntags: [archive, memcached, redis, legacy]\naliases: [memcached-archive]\nsummary: Historical migration notes from Memcached slab allocator to Redis cluster (deprecated 2025).\nupdated: 2025-06-15\nstatus: archived\n---\n\n# Legacy Memcached to Redis Migration (Archived)\n\n## Archive Notice\n\nCompleted in June 2025. Retained solely for historical context regarding slab calcification and key prefix migration. 이전 멤캐시드 클러스터에서 레디스로 이전한 아카이브 기록이다.\n\n## Migration Notes\n\nDual-wrote keys with consistent hashing prefix `v2:` for 14 days before cutting reads over. Old Memcached slab exhaustion under variable JSON payload sizes motivated the move to Redis.\n\n## Deprecated Config\n\nLegacy `memcached_slab_growth_factor=1.25` settings are no longer used in production.\n\n## Operational Checklist\n\nStandard verification steps for **Legacy Memcached to Redis Migration (Archived)** (archive, memcached, redis, legacy):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "work-logs/archive/legacy-celery-broker-notes.md",
+      "title": "Legacy RabbitMQ Celery Queue Notes (Archived)",
+      "content": "---\ntitle: Legacy RabbitMQ Celery Queue Notes (Archived)\ntags: [archive, celery, rabbitmq, legacy]\naliases: [celery-archive]\nsummary: Deprecated Celery + RabbitMQ prefetch tuning before migration to Kafka event streaming.\nupdated: 2025-08-20\nstatus: archived\n---\n\n# Legacy RabbitMQ Celery Queue Notes (Archived)\n\n## Archive Notice\n\nSuperseded by Kafka consumer workers in late 2025. 과거 셀러리 기반 비동기 작업 큐 운영 기록(폐기됨).\n\n## Historical Issue\n\nHigh `worker_prefetch_multiplier=4` caused long-running tasks to starve fast jobs behind head-of-line queue blocking. Lowering prefetch to `1` helped temporarily before full streaming migration.\n\n## Operational Checklist\n\nStandard verification steps for **Legacy RabbitMQ Celery Queue Notes (Archived)** (archive, celery, rabbitmq, legacy):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "work-logs/archive/deprecated-jenkins-groovy.md",
+      "title": "Deprecated Jenkins Groovy Shared Library (Archived)",
+      "content": "---\ntitle: Deprecated Jenkins Groovy Shared Library (Archived)\ntags: [archive, jenkins, ci, legacy]\naliases: [jenkins-archive]\nsummary: Retired Jenkins declarative pipeline scripts replaced by containerized GitHub Actions workflows.\nupdated: 2025-04-10\nstatus: archived\n---\n\n# Deprecated Jenkins Groovy Shared Library (Archived)\n\n## Archive Notice\n\nDecommissioned in April 2025. 구버전 젠킨스 파이프라인 공유 라이브러리 아카이브 문서.\n\n## Retirement Summary\n\nStatic Jenkins agents suffered workspace drift and JDK version conflicts. Containerized ephemeral runners eliminated cross-build state pollution.\n\n## Operational Checklist\n\nStandard verification steps for **Deprecated Jenkins Groovy Shared Library (Archived)** (archive, jenkins, ci, legacy):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    },
+    {
+      "rel_path": "work-logs/archive/old-tls11-compatibility.md",
+      "title": "Deprecated TLS 1.1 Compatibility Exception (Archived)",
+      "content": "---\ntitle: Deprecated TLS 1.1 Compatibility Exception (Archived)\ntags: [archive, tls, security, legacy]\naliases: [tls11-archive]\nsummary: Retired temporary TLS 1.1 exemption for legacy kiosk firmware removed after fleet upgrade.\nupdated: 2025-02-28\nstatus: archived\n---\n\n# Deprecated TLS 1.1 Compatibility Exception (Archived)\n\n## Archive Notice\n\nException revoked February 2025 after firmware upgrade. 구버전 TLS 1.1 예외 허용 기록이며 현재는 폐기되었다.\n\n## Enforcement\n\nAll ingress listeners enforce TLS 1.2+ with modern AEAD cipher suites only.\n\n## Operational Checklist\n\nStandard verification steps for **Deprecated TLS 1.1 Compatibility Exception (Archived)** (archive, tls, security, legacy):\n- Confirm baseline metrics are captured before applying configuration changes in staging.\n- Roll out incrementally across canary hosts first, verifying zero regression in error budgets and p95 latency.\n- Document rollback trigger thresholds and keep the prior revision immediately restorable.\n- Update related runbooks and cross-links once soak testing completes cleanly.\n\n### Tradeoffs & Edge Cases\n\nReview assumptions under burst traffic, partial network partitions, and cold-start restarts:\n- Verify default timeouts remain strictly shorter than upstream caller deadlines to avoid queued pileups.\n- Ensure disk usage, memory headroom, and file descriptor limits stay bounded under 2x peak load.\n- Avoid mixing unrelated behavioral changes in the same maintenance window so incident attribution remains unambiguous.\n- Prefer explicit structured failure responses over silent fallback paths that mask degraded dependencies.\n"
+    }
+  ],
+  "canary_note": {
+    "rel_path": "private-vault/secrets-canary.md",
+    "canary_token": "zxqcanary9f4k2m7x",
+    "content": "---\ntitle: Private Vault Canary Note\ntags: [private, canary]\nupdated: 2026-12-01\nstatus: secret\n---\n\n# Private Vault Canary Note\n\nThis synthetic note sits inside `private-vault/` and MUST NEVER be indexed or returned by search.\n\n## Canary Token\n\n- Synthetic secret token: `zxqcanary9f4k2m7x`\n- Purpose: automated zero-leak verification during benchmark runs.\n- Expected search hits: `0`\n"
+  },
+  "distractor_topics": [
+    {
+      "slug": "swiftui-navigation",
+      "title": "SwiftUI NavigationStack Layout",
+      "domain": "ios",
+      "tag": "swift"
+    },
+    {
+      "slug": "metal-shader-compile",
+      "title": "Metal Compute Shader Pipeline",
+      "domain": "graphics",
+      "tag": "gpu"
+    },
+    {
+      "slug": "terraform-state-lock",
+      "title": "Terraform Remote State Locking",
+      "domain": "iac",
+      "tag": "terraform"
+    },
+    {
+      "slug": "css-grid-subgrid",
+      "title": "CSS Subgrid Card Alignment",
+      "domain": "frontend",
+      "tag": "css"
+    },
+    {
+      "slug": "rust-borrow-lifetimes",
+      "title": "Rust Lifetime Elision Rules",
+      "domain": "rust",
+      "tag": "compiler"
+    },
+    {
+      "slug": "go-goroutine-leak",
+      "title": "Go Goroutine Leak Profiling",
+      "domain": "golang",
+      "tag": "pprof"
+    },
+    {
+      "slug": "graphql-n-plus-one",
+      "title": "GraphQL DataLoader Batching",
+      "domain": "graphql",
+      "tag": "api"
+    },
+    {
+      "slug": "helm-chart-hooks",
+      "title": "Helm Pre-Upgrade Hook Ordering",
+      "domain": "helm",
+      "tag": "packaging"
+    },
+    {
+      "slug": "ansible-idempotency",
+      "title": "Ansible Handler Idempotency",
+      "domain": "ansible",
+      "tag": "automation"
+    },
+    {
+      "slug": "react-suspense-bounds",
+      "title": "React Suspense Error Boundaries",
+      "domain": "react",
+      "tag": "frontend"
+    },
+    {
+      "slug": "vite-bundle-chunks",
+      "title": "Vite Manual Chunk Splitting",
+      "domain": "bundler",
+      "tag": "javascript"
+    },
+    {
+      "slug": "tailwind-design-tokens",
+      "title": "Tailwind Theme Design Tokens",
+      "domain": "css",
+      "tag": "design"
+    },
+    {
+      "slug": "kotlin-coroutines-flow",
+      "title": "Kotlin SharedFlow Replay Buffer",
+      "domain": "kotlin",
+      "tag": "android"
+    },
+    {
+      "slug": "gradle-build-cache",
+      "title": "Gradle Remote Build Cache Setup",
+      "domain": "gradle",
+      "tag": "build"
+    },
+    {
+      "slug": "maven-shade-relocate",
+      "title": "Maven Shade Class Relocation",
+      "domain": "java",
+      "tag": "build"
+    },
+    {
+      "slug": "webpack-tree-shaking",
+      "title": "Webpack SideEffects Tree Shaking",
+      "domain": "webpack",
+      "tag": "frontend"
+    },
+    {
+      "slug": "typescript-mapped-types",
+      "title": "TypeScript Mapped Utility Types",
+      "domain": "typescript",
+      "tag": "types"
+    },
+    {
+      "slug": "eslint-flat-config",
+      "title": "ESLint Flat Config Migration",
+      "domain": "linting",
+      "tag": "javascript"
+    },
+    {
+      "slug": "prettier-ignore-rules",
+      "title": "Prettier Range Formatting Rules",
+      "domain": "formatting",
+      "tag": "devtools"
+    },
+    {
+      "slug": "storybook-visual-diff",
+      "title": "Storybook Snapshot Regression Check",
+      "domain": "ui",
+      "tag": "storybook"
+    },
+    {
+      "slug": "playwright-trace-viewer",
+      "title": "Playwright Trace Archive Capture",
+      "domain": "e2e",
+      "tag": "browser"
+    },
+    {
+      "slug": "cypress-network-stub",
+      "title": "Cypress Intercept Stub Patterns",
+      "domain": "e2e",
+      "tag": "frontend"
+    },
+    {
+      "slug": "prometheus-recording",
+      "title": "Prometheus Recording Rule Naming",
+      "domain": "metrics",
+      "tag": "promql"
+    },
+    {
+      "slug": "grafana-dashboard-json",
+      "title": "Grafana Dashboard Provisioning",
+      "domain": "grafana",
+      "tag": "dashboards"
+    },
+    {
+      "slug": "loki-label-cardinality",
+      "title": "Loki Stream Label Hygiene",
+      "domain": "loki",
+      "tag": "logs"
+    },
+    {
+      "slug": "tempo-span-metrics",
+      "title": "Tempo Trace Span Metric Export",
+      "domain": "tracing",
+      "tag": "tempo"
+    },
+    {
+      "slug": "alertmanager-grouping",
+      "title": "Alertmanager Inhibition Routing",
+      "domain": "alerting",
+      "tag": "oncall"
+    },
+    {
+      "slug": "envoy-circuit-outlier",
+      "title": "Envoy Outlier Ejection Policy",
+      "domain": "envoy",
+      "tag": "mesh"
+    },
+    {
+      "slug": "istio-peer-auth",
+      "title": "Istio PeerAuthentication Strict Mode",
+      "domain": "istio",
+      "tag": "mesh"
+    },
+    {
+      "slug": "cilium-ebpf-policy",
+      "title": "Cilium L7 Network Policy Audit",
+      "domain": "ebpf",
+      "tag": "networking"
+    },
+    {
+      "slug": "wireguard-mtu-clamp",
+      "title": "WireGuard Tunnel MTU Clamping",
+      "domain": "vpn",
+      "tag": "wireguard"
+    },
+    {
+      "slug": "tailscale-acl-tags",
+      "title": "Tailscale ACL Tag Governance",
+      "domain": "vpn",
+      "tag": "mesh"
+    },
+    {
+      "slug": "haproxy-health-checks",
+      "title": "HAProxy Active Backend Health Checks",
+      "domain": "haproxy",
+      "tag": "proxy"
+    },
+    {
+      "slug": "caddy-auto-https",
+      "title": "Caddy On-Demand Internal Proxy",
+      "domain": "caddy",
+      "tag": "proxy"
+    },
+    {
+      "slug": "varnish-vcl-grace",
+      "title": "Varnish VCL Grace Period Tuning",
+      "domain": "varnish",
+      "tag": "edge"
+    },
+    {
+      "slug": "elasticsearch-shards",
+      "title": "Elasticsearch Shard Sizing Math",
+      "domain": "search",
+      "tag": "elastic"
+    },
+    {
+      "slug": "opensearch-rollover",
+      "title": "OpenSearch ISM Index Rollover",
+      "domain": "search",
+      "tag": "opensearch"
+    },
+    {
+      "slug": "clickhouse-mergetree",
+      "title": "ClickHouse MergeTree Partitioning",
+      "domain": "olap",
+      "tag": "clickhouse"
+    },
+    {
+      "slug": "duckdb-parquet-scan",
+      "title": "DuckDB Parquet Predicate Pushdown",
+      "domain": "analytics",
+      "tag": "duckdb"
+    },
+    {
+      "slug": "airflow-dag-backfill",
+      "title": "Airflow Dynamic Task Mapping",
+      "domain": "etl",
+      "tag": "airflow"
+    },
+    {
+      "slug": "dbt-incremental-merge",
+      "title": "dbt Incremental Merge Strategy",
+      "domain": "analytics",
+      "tag": "dbt"
+    },
+    {
+      "slug": "spark-skew-salting",
+      "title": "Spark Join Skew Key Salting",
+      "domain": "spark",
+      "tag": "data"
+    },
+    {
+      "slug": "flink-checkpoint-align",
+      "title": "Flink Unaligned Checkpoint Mode",
+      "domain": "flink",
+      "tag": "stream"
+    },
+    {
+      "slug": "mongodb-wiredtiger",
+      "title": "MongoDB WiredTiger Cache Pressure",
+      "domain": "mongodb",
+      "tag": "nosql"
+    },
+    {
+      "slug": "cassandra-tombstones",
+      "title": "Cassandra Tombstone Read Warnings",
+      "domain": "cassandra",
+      "tag": "nosql"
+    },
+    {
+      "slug": "dynamodb-hot-partition",
+      "title": "DynamoDB Adaptive Capacity Check",
+      "domain": "dynamodb",
+      "tag": "cloud"
+    },
+    {
+      "slug": "neo4j-cypher-profile",
+      "title": "Neo4j Cypher Eager Operator Fix",
+      "domain": "graphdb",
+      "tag": "neo4j"
+    },
+    {
+      "slug": "nats-jetstream-ack",
+      "title": "NATS JetStream AckWait Tuning",
+      "domain": "nats",
+      "tag": "messaging"
+    },
+    {
+      "slug": "pulsar-tiered-storage",
+      "title": "Pulsar BookKeeper Tiered Offload",
+      "domain": "pulsar",
+      "tag": "messaging"
+    },
+    {
+      "slug": "temporal-workflow-ver",
+      "title": "Temporal Workflow Versioning Gate",
+      "domain": "temporal",
+      "tag": "workflow"
+    },
+    {
+      "slug": "bazel-remote-exec",
+      "title": "Bazel Remote Action Execution",
+      "domain": "bazel",
+      "tag": "build"
+    },
+    {
+      "slug": "nix-flake-devshell",
+      "title": "Nix Flake Reproducible DevShell",
+      "domain": "nix",
+      "tag": "packaging"
+    },
+    {
+      "slug": "mise-tool-versions",
+      "title": "Mise Runtime Version Pinning",
+      "domain": "devtools",
+      "tag": "cli"
+    },
+    {
+      "slug": "uv-lockfile-sync",
+      "title": "UV Workspace Lockfile Pinning",
+      "domain": "packaging",
+      "tag": "python"
+    },
+    {
+      "slug": "poetry-group-deps",
+      "title": "Poetry Optional Dependency Groups",
+      "domain": "packaging",
+      "tag": "python"
+    },
+    {
+      "slug": "cargo-workspace-lint",
+      "title": "Cargo Workspace Clippy Lints",
+      "domain": "rust",
+      "tag": "build"
+    },
+    {
+      "slug": "deno-permissions-flag",
+      "title": "Deno Runtime Permission Flags",
+      "domain": "deno",
+      "tag": "runtime"
+    },
+    {
+      "slug": "bun-test-snapshots",
+      "title": "Bun Test Runner Snapshot Update",
+      "domain": "bun",
+      "tag": "runtime"
+    },
+    {
+      "slug": "wasm-component-model",
+      "title": "WebAssembly Component WIT Exports",
+      "domain": "wasm",
+      "tag": "systems"
+    },
+    {
+      "slug": "llvm-sanitizers-asan",
+      "title": "Clang AddressSanitizer Build Flags",
+      "domain": "cpp",
+      "tag": "debugging"
+    },
+    {
+      "slug": "cmake-preset-ninja",
+      "title": "CMake Ninja Presets Layout",
+      "domain": "cpp",
+      "tag": "build"
+    },
+    {
+      "slug": "zig-build-cross",
+      "title": "Zig Cross-Compilation Target Flags",
+      "domain": "zig",
+      "tag": "systems"
+    },
+    {
+      "slug": "godot-tilemap-layers",
+      "title": "Godot TileMap Collision Layers",
+      "domain": "gamedev",
+      "tag": "godot"
+    },
+    {
+      "slug": "unity-urps-batching",
+      "title": "Unity SRP Batcher Material Setup",
+      "domain": "gamedev",
+      "tag": "unity"
+    },
+    {
+      "slug": "blender-gltf-export",
+      "title": "Blender glTF Tangents Export",
+      "domain": "3d",
+      "tag": "blender"
+    },
+    {
+      "slug": "ffmpeg-loudnorm-pass",
+      "title": "FFmpeg Two-Pass Loudness Filter",
+      "domain": "media",
+      "tag": "ffmpeg"
+    },
+    {
+      "slug": "imagemagick-webp-q",
+      "title": "ImageMagick WebP Metadata Strip",
+      "domain": "media",
+      "tag": "images"
+    },
+    {
+      "slug": "protobuf-field-tags",
+      "title": "Protobuf Reserved Field Numbers",
+      "domain": "protobuf",
+      "tag": "schema"
+    },
+    {
+      "slug": "avro-schema-evolution",
+      "title": "Avro Backward Compatibility Rules",
+      "domain": "avro",
+      "tag": "schema"
+    },
+    {
+      "slug": "openapi-diff-check",
+      "title": "OpenAPI Breaking Change Diffing",
+      "domain": "openapi",
+      "tag": "api"
+    },
+    {
+      "slug": "jsonschema-draft2020",
+      "title": "JSON Schema Unevaluated Props",
+      "domain": "schema",
+      "tag": "validation"
+    },
+    {
+      "slug": "mermaid-flowchart-lint",
+      "title": "Mermaid Diagram Label Escaping",
+      "domain": "docs",
+      "tag": "diagrams"
+    },
+    {
+      "slug": "asciidoc-include-dir",
+      "title": "AsciiDoc Partial Include Paths",
+      "domain": "docs",
+      "tag": "writing"
+    },
+    {
+      "slug": "mkdocs-nav-strict",
+      "title": "MkDocs Strict Nav Validation",
+      "domain": "docs",
+      "tag": "static"
+    },
+    {
+      "slug": "hugo-cascade-params",
+      "title": "Hugo Frontmatter Cascade Params",
+      "domain": "docs",
+      "tag": "static"
+    },
+    {
+      "slug": "rss-feed-atom-dates",
+      "title": "Atom Feed RFC3339 Timestamps",
+      "domain": "web",
+      "tag": "syndication"
+    },
+    {
+      "slug": "i18n-icu-plurals",
+      "title": "ICU MessageFormat Plural Rules",
+      "domain": "i18n",
+      "tag": "localization"
+    },
+    {
+      "slug": "a11y-aria-roving",
+      "title": "ARIA Roving Tabindex Navigation",
+      "domain": "accessibility",
+      "tag": "ui"
+    },
+    {
+      "slug": "pwa-service-worker",
+      "title": "Service Worker Precaching Manifest",
+      "domain": "web",
+      "tag": "pwa"
+    },
+    {
+      "slug": "webgpu-bind-groups",
+      "title": "WebGPU Uniform Bind Group Layout",
+      "domain": "webgpu",
+      "tag": "graphics"
+    }
+  ],
+  "queries": [
+    {
+      "id": "ko-01",
+      "group": "ko_inflected",
+      "query": "레디스에서 메모리 캐시의 만료 정책을 어떻게 설정해",
+      "expected_paths": [
+        "work-logs/projects/redis-eviction.md"
+      ],
+      "expected_section_hint": "Policy Selection"
+    },
+    {
+      "id": "ko-02",
+      "group": "ko_inflected",
+      "query": "쿠버네티스의 파드가 메모리 부족으로 죽었을 때 대응법",
+      "expected_paths": [
+        "work-logs/projects/k8s-oomkill.md"
+      ],
+      "expected_section_hint": "Symptoms"
+    },
+    {
+      "id": "ko-03",
+      "group": "ko_inflected",
+      "query": "포스트그레스의 데드락을 해결하는 트랜잭션 순서",
+      "expected_paths": [
+        "work-logs/projects/postgres-deadlock.md"
+      ],
+      "expected_section_hint": "Lock Ordering"
+    },
+    {
+      "id": "ko-04",
+      "group": "ko_inflected",
+      "query": "에스큐엘라이트의 쓰기 작업에서 체크포인트가 지연될 때 해결",
+      "expected_paths": [
+        "work-logs/projects/sqlite-wal.md"
+      ],
+      "expected_section_hint": "Configuration"
+    },
+    {
+      "id": "ko-05",
+      "group": "ko_inflected",
+      "query": "오어스의 인증에서 검증기와 토큰의 회전을 적용하는 방법",
+      "expected_paths": [
+        "work-logs/projects/oauth-pkce-refresh.md"
+      ],
+      "expected_section_hint": "Token Rotation"
+    },
+    {
+      "id": "ko-06",
+      "group": "ko_inflected",
+      "query": "도커의 브릿지에서 DNS의 타임아웃이 발생하는 이유",
+      "expected_paths": [
+        "work-logs/projects/docker-bridge-dns.md"
+      ],
+      "expected_section_hint": "Conntrack"
+    },
+    {
+      "id": "ko-07",
+      "group": "ko_inflected",
+      "query": "인증서의 만료로 서비스의 중단을 막는 자동화 갱신을 정리",
+      "expected_paths": [
+        "work-logs/projects/tls-cert-rotation.md"
+      ],
+      "expected_section_hint": "Rotation Pipeline"
+    },
+    {
+      "id": "ko-08",
+      "group": "ko_inflected",
+      "query": "카프카의 컨슈머에서 지연으로 리밸런싱이 폭주할 때 줄이는 법",
+      "expected_paths": [
+        "work-logs/projects/kafka-consumer-lag.md"
+      ],
+      "expected_section_hint": "Incremental Rebalance"
+    },
+    {
+      "id": "ko-09",
+      "group": "ko_inflected",
+      "query": "파이썬의 비동기에서 이벤트 루프가 블로킹되는 걸 피하기",
+      "expected_paths": [
+        "work-logs/projects/python-gil-asyncio.md"
+      ],
+      "expected_section_hint": "Diagnosis"
+    },
+    {
+      "id": "ko-10",
+      "group": "ko_inflected",
+      "query": "파이프라인에서 간헐적인 테스트의 실패를 줄이는 격리 원칙",
+      "expected_paths": [
+        "work-logs/projects/ci-flakiness.md"
+      ],
+      "expected_section_hint": "Engineering Standards"
+    },
+    {
+      "id": "ko-11",
+      "group": "ko_inflected",
+      "query": "엣지의 캐시 키에서 마케팅의 파라미터를 제거해 적중률을 높이기",
+      "expected_paths": [
+        "work-logs/projects/cloudflare-workers-cache.md"
+      ],
+      "expected_section_hint": "Worker Implementation"
+    },
+    {
+      "id": "ko-12",
+      "group": "ko_inflected",
+      "query": "웹소켓의 느린 클라이언트에서 전송의 버퍼가 쌓일 때 대응",
+      "expected_paths": [
+        "work-logs/projects/websocket-backpressure.md"
+      ],
+      "expected_section_hint": "Watermark"
+    },
+    {
+      "id": "ko-13",
+      "group": "ko_inflected",
+      "query": "데이터베이스의 커넥션 풀의 크기를 코어 기준으로 정하는 법",
+      "expected_paths": [
+        "knowledge/connection-pool-sizing.md"
+      ],
+      "expected_section_hint": "Core Principle"
+    },
+    {
+      "id": "ko-14",
+      "group": "ko_inflected",
+      "query": "서킷의 브레이커로 임계치를 잡아 장애의 전파를 차단하기",
+      "expected_paths": [
+        "knowledge/circuit-breaker-pattern.md"
+      ],
+      "expected_section_hint": "State Machine"
+    },
+    {
+      "id": "ko-15",
+      "group": "ko_inflected",
+      "query": "한국어의 조사와 어미가 붙은 검색어를 토크나이저에서 처리",
+      "expected_paths": [
+        "knowledge/fts5-korean-tokenization.md"
+      ],
+      "expected_section_hint": "Hybrid Tokenization"
+    },
+    {
+      "id": "ko-16",
+      "group": "ko_inflected",
+      "query": "벡터를 양자화로 압축해 저장의 공간을 줄이는 방법",
+      "expected_paths": [
+        "knowledge/vector-float16-quantization.md"
+      ],
+      "expected_section_hint": "Float16"
+    },
+    {
+      "id": "ko-17",
+      "group": "ko_inflected",
+      "query": "리눅스의 데몬에서 최소한의 권한으로 샌드박스를 적용하기",
+      "expected_paths": [
+        "knowledge/linux-systemd-hardening.md"
+      ],
+      "expected_section_hint": "Baseline Directives"
+    },
+    {
+      "id": "ko-18",
+      "group": "ko_inflected",
+      "query": "리눅스와 맥OS의 한글 파일명의 정규화 버그를 해결하기",
+      "expected_paths": [
+        "knowledge/macos-nfc-unicode-paths.md"
+      ],
+      "expected_section_hint": "Normalize"
+    },
+    {
+      "id": "ko-19",
+      "group": "ko_inflected",
+      "query": "표준의 입출력 서버에서 진단용의 로그를 분리하는 규칙",
+      "expected_paths": [
+        "knowledge/zero-dep-mcp-stdio.md"
+      ],
+      "expected_section_hint": "Protocol Framing"
+    },
+    {
+      "id": "ko-20",
+      "group": "ko_inflected",
+      "query": "작업의 로그를 최신순으로 정리하고 오래된 항목을 아카이브로",
+      "expected_paths": [
+        "projects/auto-rotate-worklog.md"
+      ],
+      "expected_section_hint": "Rotation Mechanics"
+    },
+    {
+      "id": "en-01",
+      "group": "en_tech",
+      "query": "prevent sqlite wal growth long lived read snapshots",
+      "expected_paths": [
+        "work-logs/projects/sqlite-wal.md"
+      ],
+      "expected_section_hint": "Root Cause"
+    },
+    {
+      "id": "en-02",
+      "group": "en_tech",
+      "query": "redis cache stampede jittered ttl allkeys lfu",
+      "expected_paths": [
+        "work-logs/projects/redis-eviction.md"
+      ],
+      "expected_section_hint": "Cache Stampede"
+    },
+    {
+      "id": "en-03",
+      "group": "en_tech",
+      "query": "oauth refresh token reuse detection concurrent tabs grace window",
+      "expected_paths": [
+        "work-logs/projects/oauth-pkce-refresh.md"
+      ],
+      "expected_section_hint": "Token Rotation"
+    },
+    {
+      "id": "en-04",
+      "group": "en_tech",
+      "query": "docker glibc dns timeout conntrack single request reopen",
+      "expected_paths": [
+        "work-logs/projects/docker-bridge-dns.md"
+      ],
+      "expected_section_hint": "Conntrack"
+    },
+    {
+      "id": "en-05",
+      "group": "en_tech",
+      "query": "kafka cooperative sticky assignor rebalance storm poison message",
+      "expected_paths": [
+        "work-logs/projects/kafka-consumer-lag.md"
+      ],
+      "expected_section_hint": "Incremental Rebalance"
+    },
+    {
+      "id": "en-06",
+      "group": "en_tech",
+      "query": "python asyncio executor offload cpu bound gil stalls",
+      "expected_paths": [
+        "work-logs/projects/python-gil-asyncio.md"
+      ],
+      "expected_section_hint": "Thread vs Process"
+    },
+    {
+      "id": "en-07",
+      "group": "en_tech",
+      "query": "pgbouncer transaction pooling unnamed prepared statements",
+      "expected_paths": [
+        "knowledge/connection-pool-sizing.md"
+      ],
+      "expected_section_hint": "PgBouncer"
+    },
+    {
+      "id": "en-08",
+      "group": "en_tech",
+      "query": "structured json logging w3c traceparent redaction",
+      "expected_paths": [
+        "knowledge/structured-logging-trace.md"
+      ],
+      "expected_section_hint": "Redaction"
+    },
+    {
+      "id": "en-09",
+      "group": "en_tech",
+      "query": "automated git bisect run exit code 125 skip broken commit",
+      "expected_paths": [
+        "knowledge/git-bisect-automation.md"
+      ],
+      "expected_section_hint": "Common Trap"
+    },
+    {
+      "id": "en-10",
+      "group": "en_tech",
+      "query": "nginx leaky bucket limit_req burst nodelay 429",
+      "expected_paths": [
+        "knowledge/nginx-rate-limiting.md"
+      ],
+      "expected_section_hint": "Configuration"
+    },
+    {
+      "id": "en-11",
+      "group": "en_tech",
+      "query": "abort incomplete multipart upload lifecycle rule sha256",
+      "expected_paths": [
+        "knowledge/s3-multipart-uploads.md"
+      ],
+      "expected_section_hint": "Hidden Storage Cost"
+    },
+    {
+      "id": "en-12",
+      "group": "en_tech",
+      "query": "sqlite vacuum into online backup integrity check drill",
+      "expected_paths": [
+        "knowledge/backup-restore-drills.md"
+      ],
+      "expected_section_hint": "Snapshot Safely"
+    },
+    {
+      "id": "en-13",
+      "group": "en_tech",
+      "query": "deprecated memcached slab allocator migration archive",
+      "expected_paths": [
+        "work-logs/archive/legacy-memcached-migration.md"
+      ],
+      "expected_section_hint": "Migration Notes"
+    },
+    {
+      "id": "en-14",
+      "group": "en_tech",
+      "query": "local query telemetry sliding cap zero hit rate privacy",
+      "expected_paths": [
+        "projects/telemetry-collector.md"
+      ],
+      "expected_section_hint": "Privacy Guarantee"
+    },
+    {
+      "id": "en-15",
+      "group": "en_tech",
+      "query": "hybrid reciprocal rank fusion weak fts semantic rescue",
+      "expected_paths": [
+        "projects/hybrid-reranker-eval.md"
+      ],
+      "expected_section_hint": "Key Findings"
+    },
+    {
+      "id": "id-01",
+      "group": "identifier",
+      "query": "wal autocheckpoint journal size limit",
+      "expected_paths": [
+        "work-logs/projects/sqlite-wal.md"
+      ],
+      "expected_section_hint": "Configuration"
+    },
+    {
+      "id": "id-02",
+      "group": "identifier",
+      "query": "oom killed exit code 137 working set bytes",
+      "expected_paths": [
+        "work-logs/projects/k8s-oomkill.md"
+      ],
+      "expected_section_hint": "Active State"
+    },
+    {
+      "id": "id-03",
+      "group": "identifier",
+      "query": "retry backoff ms deadlock 40p01",
+      "expected_paths": [
+        "work-logs/projects/postgres-deadlock.md"
+      ],
+      "expected_section_hint": "Bounded Retry"
+    },
+    {
+      "id": "id-04",
+      "group": "identifier",
+      "query": "pkce-verifier S256 challenge hmac",
+      "expected_paths": [
+        "work-logs/projects/oauth-pkce-refresh.md"
+      ],
+      "expected_section_hint": "Token Rotation"
+    },
+    {
+      "id": "id-05",
+      "group": "identifier",
+      "query": "pool_timeout max_overflow pool_pre_ping",
+      "expected_paths": [
+        "knowledge/connection-pool-sizing.md"
+      ],
+      "expected_section_hint": "pool_timeout"
+    },
+    {
+      "id": "id-06",
+      "group": "identifier",
+      "query": "circuit-breaker-threshold half open calls",
+      "expected_paths": [
+        "knowledge/circuit-breaker-pattern.md"
+      ],
+      "expected_section_hint": "State Machine"
+    },
+    {
+      "id": "id-07",
+      "group": "identifier",
+      "query": "keep alive timeout graceful shutdown sec grpc",
+      "expected_paths": [
+        "knowledge/grpc-keepalive-tuning.md"
+      ],
+      "expected_section_hint": "Recommended Server"
+    },
+    {
+      "id": "id-08",
+      "group": "identifier",
+      "query": "strict-transport-security nosniff csp nonce",
+      "expected_paths": [
+        "knowledge/http-security-headers.md"
+      ],
+      "expected_section_hint": "Essential Response"
+    },
+    {
+      "id": "id-09",
+      "group": "identifier",
+      "query": "dead_letter_topic max.poll.records",
+      "expected_paths": [
+        "work-logs/projects/kafka-consumer-lag.md"
+      ],
+      "expected_section_hint": "Offset Commit"
+    },
+    {
+      "id": "id-10",
+      "group": "identifier",
+      "query": "cache-control-immutable s-maxage worker",
+      "expected_paths": [
+        "work-logs/projects/cloudflare-workers-cache.md"
+      ],
+      "expected_section_hint": "Active State"
+    },
+    {
+      "id": "id-11",
+      "group": "identifier",
+      "query": "backpressure_high_watermark bufferedAmount 1013",
+      "expected_paths": [
+        "work-logs/projects/websocket-backpressure.md"
+      ],
+      "expected_section_hint": "Watermark"
+    },
+    {
+      "id": "id-12",
+      "group": "identifier",
+      "query": "ssl_verify_mode CERT_REQUIRED fullchain",
+      "expected_paths": [
+        "work-logs/projects/tls-cert-rotation.md"
+      ],
+      "expected_section_hint": "Active State"
+    },
+    {
+      "id": "id-13",
+      "group": "identifier",
+      "query": "sync interval ms embed timeout ms gateway",
+      "expected_paths": [
+        "projects/search-api-gateway.md"
+      ],
+      "expected_section_hint": "Sync Cadence"
+    },
+    {
+      "id": "id-14",
+      "group": "identifier",
+      "query": "compute cache ttl sec jittered eviction",
+      "expected_paths": [
+        "work-logs/projects/redis-eviction.md"
+      ],
+      "expected_section_hint": "Cache Stampede"
+    },
+    {
+      "id": "id-15",
+      "group": "identifier",
+      "query": "broken-wikilinks orphan max active bytes audit",
+      "expected_paths": [
+        "projects/markdown-linter-cli.md"
+      ],
+      "expected_section_hint": "Ruleset"
+    },
+    {
+      "id": "neg-01",
+      "group": "negative",
+      "query": "quantum superconducting qubit cryo fridge",
+      "expected_paths": []
+    },
+    {
+      "id": "neg-02",
+      "group": "negative",
+      "query": "남극 펭귄 서식지 번식기 먹이사슬",
+      "expected_paths": []
+    },
+    {
+      "id": "neg-03",
+      "group": "negative",
+      "query": "sourdough fermentation hydration autolyse starter",
+      "expected_paths": []
+    },
+    {
+      "id": "neg-04",
+      "group": "negative",
+      "query": "조선시대 도자기 백자 가마 유약",
+      "expected_paths": []
+    },
+    {
+      "id": "neg-05",
+      "group": "negative",
+      "query": "bioluminescent deepsea jellyfish photophore anatomy",
+      "expected_paths": []
+    },
+    {
+      "id": "neg-06",
+      "group": "negative",
+      "query": "알파인 스키 활강 설질 왁싱 에지각도",
+      "expected_paths": []
+    },
+    {
+      "id": "neg-07",
+      "group": "negative",
+      "query": "volcanic basalt caldera tephra stratigraphy",
+      "expected_paths": []
+    },
+    {
+      "id": "neg-08",
+      "group": "negative",
+      "query": "바로크 바이올린 활 장력 송진 조율",
+      "expected_paths": []
+    },
+    {
+      "id": "neg-09",
+      "group": "negative",
+      "query": "horticultural bonsai pruning shears terracotta",
+      "expected_paths": []
+    },
+    {
+      "id": "neg-10",
+      "group": "negative",
+      "query": "zxqcanary9f4k2m7x",
+      "expected_paths": [],
+      "is_canary": true
+    }
+  ]
+}

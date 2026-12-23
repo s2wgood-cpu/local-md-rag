@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+import os
 import posixpath
 import re
 import sqlite3
@@ -15,9 +16,17 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from . import auditor, config, search, semantic
 
 ACTIVE_STATE_RE = re.compile(
-    r"^[ ]{0,3}##[ \t]+(?:Active State|📌[ \t]*현재 유효 상태)\b",
+    r"^[ ]{0,3}##[ \t]+Active State\b",
     re.MULTILINE,
 )
+
+
+def _active_state_pattern(vault_dir: Path) -> re.Pattern[str]:
+    headings = config.get_active_state_headings(vault_dir=vault_dir)
+    if not headings:
+        return ACTIVE_STATE_RE
+    escaped = "|".join(re.escape(h) for h in headings)
+    return re.compile(rf"^[ ]{{0,3}}##[ \t]+(?:{escaped})\b", re.MULTILINE)
 
 
 def _strip_code(text: str) -> str:
@@ -164,6 +173,41 @@ def _compute_semantic_bridges_numpy(
 
 _STDLIB_BLOCK_THRESHOLD = 350
 _STDLIB_TOP_HUBS = 60
+DEFAULT_MAX_BRIDGE_NODES = 1200
+MIN_ENV_BRIDGE_NODES = 50
+_BRIDGE_TIER_RANK: Dict[str, int] = {
+    "active_core": 0,
+    "moc": 0,
+    "core": 0,
+    "index": 0,
+    "focus": 0,
+    "active_project": 1,
+    "project": 1,
+    "worklog": 1,
+    "active_knowledge": 2,
+    "active": 2,
+    "knowledge": 2,
+    "research": 2,
+    "guide": 2,
+    "other": 2,
+    "catalog": 3,
+    "archive": 4,
+    "raw_archive": 4,
+    "archived": 4,
+}
+
+
+def _resolve_max_bridge_nodes(max_bridge_nodes: Optional[int]) -> int:
+    if max_bridge_nodes is not None:
+        return max(0, int(max_bridge_nodes))
+    raw = os.environ.get("MD_RAG_MAX_BRIDGE_NODES", "").strip()
+    if not raw:
+        return DEFAULT_MAX_BRIDGE_NODES
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_BRIDGE_NODES
+    return max(MIN_ENV_BRIDGE_NODES, parsed)
 
 
 def _compute_semantic_bridges_stdlib(
@@ -260,20 +304,25 @@ def _enrich_from_db(
     bridge_min_sim: float,
     max_bridges_per_node: int,
     max_total_bridges: int,
+    max_bridge_nodes: int = DEFAULT_MAX_BRIDGE_NODES,
     node_degrees: Optional[Dict[str, int]] = None,
-) -> Tuple[Dict[str, str], Dict[str, int], Dict[str, str], List[Dict[str, Any]]]:
+    node_mtimes: Optional[Dict[str, float]] = None,
+    node_fallback_tiers: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, str], Dict[str, int], Dict[str, str], List[Dict[str, Any]], bool, int]:
     tiers: Dict[str, str] = {}
     chunk_counts: Dict[str, int] = {}
     top_categories: Dict[str, str] = {}
     semantic_edges: List[Dict[str, Any]] = []
+    bridges_truncated = False
+    bridge_candidate_count = 0
 
     if not db_path.exists() or not visible_ids:
-        return tiers, chunk_counts, top_categories, semantic_edges
+        return tiers, chunk_counts, top_categories, semantic_edges, bridges_truncated, bridge_candidate_count
 
     try:
         conn = _open_sqlite_readonly(db_path)
     except sqlite3.DatabaseError:
-        return tiers, chunk_counts, top_categories, semantic_edges
+        return tiers, chunk_counts, top_categories, semantic_edges, bridges_truncated, bridge_candidate_count
     try:
         tables = {
             str(r[0])
@@ -341,6 +390,25 @@ def _enrich_from_db(
                     emb_ids = sorted(
                         rp for rp, d in vec_dims.items() if d == dominant_dim and rp in vec_sums_np
                     )
+                else:
+                    emb_ids = sorted(
+                        rp for rp, d in vec_dims.items() if d == dominant_dim and rp in vec_sums_py
+                    )
+
+                bridge_candidate_count = len(emb_ids)
+                if max_bridge_nodes >= 0 and bridge_candidate_count > max_bridge_nodes:
+                    bridges_truncated = True
+                    mtimes_map = node_mtimes or {}
+                    fallback_map = node_fallback_tiers or {}
+
+                    def _bridge_sort_key(rp: str) -> Tuple[int, float, str]:
+                        tier_str = str(tiers.get(rp) or fallback_map.get(rp, "other")).lower()
+                        tier_rank = _BRIDGE_TIER_RANK.get(tier_str, 2)
+                        return (tier_rank, -float(mtimes_map.get(rp, 0.0)), rp)
+
+                    emb_ids = sorted(sorted(emb_ids, key=_bridge_sort_key)[:max_bridge_nodes])
+
+                if np is not None:
                     emb_vecs = [vec_sums_np[rp] for rp in emb_ids]
                     semantic_edges = _compute_semantic_bridges_numpy(
                         emb_ids,
@@ -351,9 +419,6 @@ def _enrich_from_db(
                         max_total_bridges=max_total_bridges,
                     )
                 else:
-                    emb_ids = sorted(
-                        rp for rp, d in vec_dims.items() if d == dominant_dim and rp in vec_sums_py
-                    )
                     normed_vecs: List[Tuple[float, ...]] = []
                     kept_ids: List[str] = []
                     for rp in emb_ids:
@@ -376,7 +441,7 @@ def _enrich_from_db(
     finally:
         conn.close()
 
-    return tiers, chunk_counts, top_categories, semantic_edges
+    return tiers, chunk_counts, top_categories, semantic_edges, bridges_truncated, bridge_candidate_count
 
 
 def build_vault_graph(
@@ -389,6 +454,7 @@ def build_vault_graph(
     bridge_min_sim: float = 0.78,
     max_bridges_per_node: int = 2,
     max_total_bridges: int = 400,
+    max_bridge_nodes: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build a JSON-serializable knowledge graph of non-private vault markdown notes."""
     t0 = time.perf_counter()
@@ -404,6 +470,8 @@ def build_vault_graph(
                 "nodes": 0,
                 "wikilinks": 0,
                 "semantic_bridges": 0,
+                "bridges_truncated": False,
+                "bridge_candidate_count": 0,
                 "orphans": 0,
                 "categories": {},
             },
@@ -420,6 +488,12 @@ def build_vault_graph(
     else:
         resolved_private = base_private
 
+    conventions = config.get_vault_conventions(vault_dir=root_resolved)
+    archive_dir_names = auditor._archive_markers_for_conventions(conventions)
+    index_stems = frozenset(
+        config.norm_nfc(str(s)).lower() for s in conventions.get("index_stems", ())
+    )
+    active_state_re = _active_state_pattern(root_resolved)
     all_md_files = auditor._walk_non_private_markdown(root_resolved, resolved_private)
 
     # First pass: read note metadata & build link lookup indexes
@@ -443,7 +517,7 @@ def build_vault_graph(
             continue
 
         parsed = search.parse_frontmatter_and_fields(raw_txt, stem=fpath.stem)
-        is_archive = auditor._is_archive_parts(parts)
+        is_archive = auditor._is_archive_parts(parts, archive_dir_names=archive_dir_names)
         if is_archive:
             archive_set.add(rel_path)
 
@@ -452,13 +526,14 @@ def build_vault_graph(
             updated = datetime.fromtimestamp(st.st_mtime).astimezone().strftime("%Y-%m-%d")
 
         no_fence = auditor.FENCED_CODE_RE.sub("", raw_txt)
-        has_active_state = bool(ACTIVE_STATE_RE.search(no_fence))
+        has_active_state = bool(active_state_re.search(no_fence))
 
         raw_nodes[rel_path] = {
             "id": rel_path,
             "stem_low": auditor.normalize_note_key(fpath.stem).lower(),
             "title": str(parsed.get("title") or config.norm_nfc(fpath.stem)),
             "bytes": int(st.st_size),
+            "mtime": float(st.st_mtime),
             "updated": updated,
             "is_archive": is_archive,
             "has_active_state": has_active_state,
@@ -519,10 +594,25 @@ def build_vault_graph(
     chunks_map: Dict[str, int] = {}
     cats_map: Dict[str, str] = {}
     semantic_edges: List[Dict[str, Any]] = []
+    bridges_truncated = False
+    bridge_candidate_count = 0
+    eff_max_bridge_nodes = _resolve_max_bridge_nodes(max_bridge_nodes)
 
     if db_path is not None:
         node_degrees = {rp: in_deg.get(rp, 0) + out_deg.get(rp, 0) for rp in visible_ids}
-        tiers_map, chunks_map, cats_map, semantic_edges = _enrich_from_db(
+        node_mtimes = {rp: float(raw_nodes[rp]["mtime"]) for rp in visible_ids}
+        node_fallback_tiers = {
+            rp: ("archive" if raw_nodes[rp]["is_archive"] else "active_project")
+            for rp in visible_ids
+        }
+        (
+            tiers_map,
+            chunks_map,
+            cats_map,
+            semantic_edges,
+            bridges_truncated,
+            bridge_candidate_count,
+        ) = _enrich_from_db(
             Path(db_path).expanduser(),
             visible_ids,
             include_semantic_bridges=bool(include_semantic_bridges),
@@ -530,7 +620,10 @@ def build_vault_graph(
             bridge_min_sim=float(bridge_min_sim),
             max_bridges_per_node=int(max_bridges_per_node),
             max_total_bridges=int(max_total_bridges),
+            max_bridge_nodes=eff_max_bridge_nodes,
             node_degrees=node_degrees,
+            node_mtimes=node_mtimes,
+            node_fallback_tiers=node_fallback_tiers,
         )
 
     # Assemble nodes & stats
@@ -546,7 +639,7 @@ def build_vault_graph(
         deg = in_d + out_d
         is_orphan = (
             deg == 0
-            and info["stem_low"] not in auditor.INDEX_STEMS
+            and info["stem_low"] not in index_stems
             and not is_archive
         )
         if is_orphan:
@@ -589,6 +682,8 @@ def build_vault_graph(
             "nodes": len(nodes),
             "wikilinks": len(wikilink_edges),
             "semantic_bridges": len(semantic_edges),
+            "bridges_truncated": bool(bridges_truncated),
+            "bridge_candidate_count": int(bridge_candidate_count),
             "orphans": orphan_count,
             "categories": categories_sorted,
         },

@@ -10,7 +10,7 @@ import sys
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import config
 
@@ -19,17 +19,13 @@ DEFAULT_OVERSIZED_MASTER_BYTES = 50 * 1024
 DEFAULT_WORKLOG_ROTATE_ENTRIES = 8
 DEFAULT_WORKLOG_ROTATE_BYTES = 18 * 1024
 
-ARCHIVE_DIR_NAMES: frozenset[str] = frozenset(
-    {
-        "archive",
-        "아카이브",
-        ".archive",
-        ".raw_archives",
-        "_archive",
-        "_legacy_drafts",
-    }
+DEFAULT_ARCHIVE_MARKERS: frozenset[str] = frozenset(
+    config.LOCALE_PRESETS["default"]["archive_dir_markers"]
+) | frozenset({".archive"})
+ARCHIVE_DIR_NAMES: frozenset[str] = DEFAULT_ARCHIVE_MARKERS
+INDEX_STEMS: frozenset[str] = frozenset(
+    config.LOCALE_PRESETS["default"]["index_stems"]
 )
-INDEX_STEMS: frozenset[str] = frozenset({"readme", "index", "00_index", "00_작업로그_종합_인덱스"})
 LINK_PATTERN = re.compile(r"\[\[(.*?)\]\]")
 FENCED_CODE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
@@ -57,11 +53,29 @@ def normalize_note_key(name: str) -> str:
     return s
 
 
-def _is_archive_parts(parts: Sequence[str]) -> bool:
+def _archive_markers_for_conventions(conventions: Dict[str, Any]) -> frozenset[str]:
+    markers: Set[str] = {".archive"}
+    for key in ("archive_dir_markers", "standard_archive_markers"):
+        for item in conventions.get(key, ()):
+            nfc = config.norm_nfc(str(item))
+            markers.add(nfc)
+            markers.add(nfc.lower())
+    arch_sub = config.norm_nfc(str(conventions.get("archive_subpath", "")))
+    if arch_sub:
+        markers.add(arch_sub)
+        markers.add(arch_sub.lower())
+    return frozenset(markers)
+
+
+def _is_archive_parts(
+    parts: Sequence[str],
+    archive_dir_names: Optional[frozenset[str]] = None,
+) -> bool:
+    markers = archive_dir_names if archive_dir_names is not None else DEFAULT_ARCHIVE_MARKERS
     for part in parts[:-1]:
         nfc = config.norm_nfc(part)
         low = nfc.lower()
-        if nfc in ARCHIVE_DIR_NAMES or low in ARCHIVE_DIR_NAMES or low.startswith(".archive"):
+        if nfc in markers or low in markers or low.startswith(".archive"):
             return True
     return False
 
@@ -149,13 +163,18 @@ def audit_vault(
         )
     else:
         resolved_private = base_private
+    conventions = config.get_vault_conventions(root_resolved)
+    archive_dir_names = _archive_markers_for_conventions(conventions)
+    index_stems = frozenset(
+        config.norm_nfc(str(s)).lower() for s in conventions.get("index_stems", ())
+    )
     wl_root, proj_dir, _ = config.resolve_worklog_subdirs(root_resolved, worklog_dir)
 
     all_md_files = _walk_non_private_markdown(root_resolved, resolved_private)
     active_files = [
         p
         for p in all_md_files
-        if not _is_archive_parts(p.relative_to(root_resolved).parts)
+        if not _is_archive_parts(p.relative_to(root_resolved).parts, archive_dir_names)
     ]
 
     rel_map: Dict[str, Path] = {}
@@ -233,7 +252,7 @@ def audit_vault(
         rel_ap = ap.relative_to(root_resolved)
         parts_low = {part.lower() for part in rel_ap.parts}
         stem_low = normalize_note_key(ap.stem).lower()
-        if "moc" in parts_low or stem_low in INDEX_STEMS:
+        if "moc" in parts_low or stem_low in index_stems:
             continue
         if len(incoming_links[ap]) == 0 and len(outgoing_links[ap]) == 0:
             orphan_nodes.append(str(rel_ap).replace("\\", "/"))

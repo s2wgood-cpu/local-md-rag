@@ -382,6 +382,114 @@ class TestMcpServer(unittest.TestCase):
         demo_txt = (self.vault / "work-logs" / "projects" / "demo.md").read_text(encoding="utf-8")
         self.assertIn("**[Host]**: build-box-01", demo_txt)
 
+    def test_read_only_mode_hides_and_blocks_append_worklog(self) -> None:
+        from unittest import mock
+
+        from local_md_rag import mcp_server
+        from local_md_rag import search as search_mod
+
+        demo_path = self.vault / "work-logs" / "projects" / "demo.md"
+        demo_orig = demo_path.read_text(encoding="utf-8")
+        missing_db = self.vault / ".local-md-rag" / "readonly_missing.db"
+
+        # tools/list omits append_worklog
+        list_resp = mcp_server.handle_request(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            vault_dir=self.vault,
+            db_path=missing_db,
+            read_only=True,
+        )
+        tool_names = {t["name"] for t in list_resp["result"]["tools"]}
+        self.assertEqual(
+            tool_names,
+            {"search_memory", "search_chunks", "audit_vault", "vault_stats"},
+        )
+        self.assertNotIn("append_worklog", tool_names)
+
+        # tools/call for append_worklog rejected with isError: True and 0 bytes written
+        app_resp = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "append_worklog",
+                    "arguments": {
+                        "project": "demo",
+                        "title": "Should not write",
+                        "body": "- **Change**: blocked",
+                    },
+                },
+            },
+            vault_dir=self.vault,
+            db_path=missing_db,
+            read_only=True,
+        )
+        self.assertTrue(app_resp["result"]["isError"])
+        err_text = app_resp["result"]["content"][0]["text"]
+        self.assertIn("--read-only", err_text)
+        self.assertEqual(demo_path.read_text(encoding="utf-8"), demo_orig)
+        self.assertFalse(missing_db.exists())
+
+        # vault_stats must NOT create DB in read_only mode
+        stats_resp = mcp_server.handle_request(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "vault_stats", "arguments": {}}},
+            vault_dir=self.vault,
+            db_path=missing_db,
+            read_only=True,
+        )
+        self.assertFalse(stats_resp["result"]["isError"])
+        self.assertFalse(missing_db.exists())
+
+        # search_memory and search_chunks forward read_only=True
+        with mock.patch.object(search_mod, "search_vault", wraps=search_mod.search_vault) as spy:
+            for tool_name in ("search_memory", "search_chunks"):
+                resp = mcp_server.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": {"query": "oom"}},
+                    },
+                    vault_dir=self.vault,
+                    db_path=missing_db,
+                    read_only=True,
+                )
+                self.assertFalse(resp["result"]["isError"])
+                self.assertIs(spy.call_args.kwargs.get("read_only"), True)
+        self.assertFalse(missing_db.exists())
+
+        # Subprocess CLI --read-only integration check
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["MD_RAG_EMBED_URL"] = ""
+        msgs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "append_worklog",
+                    "arguments": {"project": "demo", "title": "CLI RO", "body": "blocked"},
+                },
+            },
+        ]
+        proc = subprocess.run(
+            [sys.executable, "-m", "local_md_rag.mcp_server", "--vault", str(self.vault), "--read-only"],
+            input="\n".join(json.dumps(m) for m in msgs) + "\n",
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}")
+        by_id = {json.loads(ln)["id"]: json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()}
+        self.assertNotIn("append_worklog", {t["name"] for t in by_id[1]["result"]["tools"]})
+        self.assertTrue(by_id[2]["result"]["isError"])
+        self.assertEqual(demo_path.read_text(encoding="utf-8"), demo_orig)
+
 
 if __name__ == "__main__":
     unittest.main()

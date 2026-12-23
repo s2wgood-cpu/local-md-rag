@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import re
 import sys
@@ -36,14 +37,26 @@ ENTRY_SEC_RE = re.compile(
     re.DOTALL | re.MULTILINE,
 )
 
-STATE_SECTION_RE = re.compile(
-    r"(^## (?:Active State|📌 현재 유효 상태)[^\n]*\n)(.*?)(?=^---[ \t]*$|^<!-- LOG_TOP -->[ \t]*$|^### |\Z)",
-    re.DOTALL | re.MULTILINE,
-)
+@functools.lru_cache(maxsize=16)
+def _build_active_state_patterns(headings: Tuple[str, ...]) -> Tuple[re.Pattern[str], re.Pattern[str]]:
+    """Compile (section_re, update_re) matching the given Active State heading labels."""
+    cleaned = [re.escape(h) for h in headings if h]
+    if not cleaned:
+        cleaned = [re.escape(h) for h in config.LOCALE_PRESETS["default"]["active_state_headings"]]
+    alt = "|".join(cleaned)
+    section_re = re.compile(
+        rf"(^## (?:{alt})[^\n]*\n)(.*?)(?=^---[ \t]*$|^<!-- LOG_TOP -->[ \t]*$|^### |\Z)",
+        re.DOTALL | re.MULTILINE,
+    )
+    update_re = re.compile(
+        rf"(^## (?:{alt})[^\n]*\n)(.*?)(?=\n---|\n<!-- LOG_TOP -->[ \t]*$|\n### |\Z)",
+        re.DOTALL | re.MULTILINE,
+    )
+    return section_re, update_re
 
-STATE_UPDATE_RE = re.compile(
-    r"(^## (?:Active State|📌 현재 유효 상태)[^\n]*\n)(.*?)(?=\n---|\n<!-- LOG_TOP -->[ \t]*$|\n### |\Z)",
-    re.DOTALL | re.MULTILINE,
+
+STATE_SECTION_RE, STATE_UPDATE_RE = _build_active_state_patterns(
+    config.LOCALE_PRESETS["default"]["active_state_headings"]
 )
 
 
@@ -330,9 +343,16 @@ def _canonical_state_key(key: str) -> str:
     return re.sub(r"\s+", " ", s).strip().casefold()
 
 
-def inspect_state_block(text: str) -> Dict[str, object]:
+def inspect_state_block(
+    text: str,
+    *,
+    headings: Optional[Tuple[str, ...]] = None,
+    vault_dir: Optional[Path] = None,
+) -> Dict[str, object]:
     """Return bullet count, UTF-8 byte size, and bloat warning flag for Active State."""
-    m = STATE_SECTION_RE.search(text)
+    eff_headings = headings if headings is not None else config.get_active_state_headings(vault_dir)
+    section_re, _ = _build_active_state_patterns(tuple(eff_headings))
+    m = section_re.search(text)
     if not m:
         return {"bullets": 0, "bytes": 0, "warn": False}
     bullet_lines = [ln.strip() for ln in m.group(2).splitlines() if ln.strip().startswith("- ")]
@@ -342,20 +362,36 @@ def inspect_state_block(text: str) -> Dict[str, object]:
     return {"bullets": bullets, "bytes": bytes_len, "warn": warn}
 
 
-def update_state_block(content: str, new_state: str) -> str:
+def update_state_block(
+    content: str,
+    new_state: str,
+    *,
+    headings: Optional[Tuple[str, ...]] = None,
+    vault_dir: Optional[Path] = None,
+) -> str:
     clean_state = new_state.strip()
     if not clean_state:
         return content
-    m = STATE_UPDATE_RE.search(content)
+    eff_headings = headings if headings is not None else config.get_active_state_headings(vault_dir)
+    _, update_re = _build_active_state_patterns(tuple(eff_headings))
+    m = update_re.search(content)
     if m:
         return content[: m.start()] + m.group(1) + clean_state + "\n" + content[m.end() :]
     return content
 
 
-def upsert_state_lines(content: str, additions: Sequence[str]) -> str:
+def upsert_state_lines(
+    content: str,
+    additions: Sequence[str],
+    *,
+    headings: Optional[Tuple[str, ...]] = None,
+    vault_dir: Optional[Path] = None,
+) -> str:
     if not additions:
         return content
-    m = STATE_UPDATE_RE.search(content)
+    eff_headings = headings if headings is not None else config.get_active_state_headings(vault_dir)
+    _, update_re = _build_active_state_patterns(tuple(eff_headings))
+    m = update_re.search(content)
     if not m:
         return content
 
@@ -893,15 +929,16 @@ def append_entry(
                 target_archive_bytes=target_archive_bytes,
                 target_archive_entries=target_archive_entries,
             )
+        active_headings = config.get_active_state_headings(resolved_vault)
         state_updated = False
         if state and state.strip():
-            content = update_state_block(content, state)
+            content = update_state_block(content, state, headings=active_headings)
             state_updated = True
         elif state_add_list:
-            content = upsert_state_lines(content, state_add_list)
+            content = upsert_state_lines(content, state_add_list, headings=active_headings)
             state_updated = True
         if state_updated:
-            state_info = inspect_state_block(content)
+            state_info = inspect_state_block(content, headings=active_headings)
             state_warn = bool(state_info["warn"])
             if state_warn:
                 sys.stderr.write(

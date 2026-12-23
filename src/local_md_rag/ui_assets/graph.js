@@ -340,7 +340,7 @@
       down: false,
       dragged: false,
       mode: "orbit", // "node" | "orbit" | "pan"
-      id: null,
+      pointerId: null,
       startX: 0,
       startY: 0,
       lastX: 0,
@@ -355,6 +355,7 @@
     this._onPointerDown = this._handlePointerDown.bind(this);
     this._onPointerMove = this._handlePointerMove.bind(this);
     this._onPointerUp = this._handlePointerUp.bind(this);
+    this._onPointerCancel = this._handlePointerCancel.bind(this);
     this._onPointerLeave = this._handlePointerLeave.bind(this);
     this._onWheel = this._handleWheel.bind(this);
     this._onContextMenu = function (evt) { evt.preventDefault(); };
@@ -362,7 +363,7 @@
 
     if (this.canvas && typeof this.canvas.addEventListener === "function") {
       this.canvas.addEventListener("pointerdown", this._onPointerDown);
-      this.canvas.addEventListener("pointercancel", this._onPointerUp);
+      this.canvas.addEventListener("pointercancel", this._onPointerCancel);
       this.canvas.addEventListener("pointerleave", this._onPointerLeave);
       this.canvas.addEventListener("wheel", this._onWheel, { passive: false });
       this.canvas.addEventListener("contextmenu", this._onContextMenu);
@@ -370,7 +371,7 @@
     if (typeof global.addEventListener === "function") {
       global.addEventListener("pointermove", this._onPointerMove);
       global.addEventListener("pointerup", this._onPointerUp);
-      global.addEventListener("pointercancel", this._onPointerUp);
+      global.addEventListener("pointercancel", this._onPointerCancel);
       global.addEventListener("resize", this._onResize);
     }
 
@@ -392,7 +393,7 @@
     }
     if (this.canvas && typeof this.canvas.removeEventListener === "function") {
       this.canvas.removeEventListener("pointerdown", this._onPointerDown);
-      this.canvas.removeEventListener("pointercancel", this._onPointerUp);
+      this.canvas.removeEventListener("pointercancel", this._onPointerCancel);
       this.canvas.removeEventListener("pointerleave", this._onPointerLeave);
       this.canvas.removeEventListener("wheel", this._onWheel);
       this.canvas.removeEventListener("contextmenu", this._onContextMenu);
@@ -400,7 +401,7 @@
     if (typeof global.removeEventListener === "function") {
       global.removeEventListener("pointermove", this._onPointerMove);
       global.removeEventListener("pointerup", this._onPointerUp);
-      global.removeEventListener("pointercancel", this._onPointerUp);
+      global.removeEventListener("pointercancel", this._onPointerCancel);
       global.removeEventListener("resize", this._onResize);
     }
     if (this._ro) this._ro.disconnect();
@@ -1931,6 +1932,7 @@
   };
 
   ObservatoryGraph.prototype._handlePointerDown = function (evt) {
+    if (this.pointer.down) return;
     if (evt.button !== 0 && evt.button !== 1 && evt.button !== 2) return;
     if (evt.button === 1 || evt.button === 2) evt.preventDefault();
 
@@ -1938,7 +1940,12 @@
     var node = evt.button === 0 ? this._pickNode(pos.x, pos.y) : null;
     this.pointer.down = true;
     this.pointer.dragged = false;
-    this.pointer.id = evt.pointerId;
+    this.pointer.pointerId = evt.pointerId;
+    try {
+      if (this.canvas && typeof this.canvas.setPointerCapture === "function" && evt.pointerId != null) {
+        this.canvas.setPointerCapture(evt.pointerId);
+      }
+    } catch (_) {}
     this.pointer.startX = pos.x;
     this.pointer.startY = pos.y;
     this.pointer.lastX = pos.x;
@@ -1973,7 +1980,7 @@
 
   ObservatoryGraph.prototype._handlePointerMove = function (evt) {
     var pos = this._canvasPos(evt);
-    if (this.pointer.down && evt.pointerId === this.pointer.id) {
+    if (this.pointer.down && (this.pointer.pointerId == null || evt.pointerId === this.pointer.pointerId)) {
       var dx = pos.x - this.pointer.lastX;
       var dy = pos.y - this.pointer.lastY;
       this.pointer.lastX = pos.x;
@@ -2037,13 +2044,21 @@
   };
 
   ObservatoryGraph.prototype._handlePointerUp = function (evt) {
-    if (!this.pointer.down || evt.pointerId !== this.pointer.id) return;
-    var cancelled = evt.type === "pointercancel";
+    if (!this.pointer.down) return;
+    var cancelled = Boolean(evt && evt.type === "pointercancel");
+    if (!cancelled && this.pointer.pointerId != null && (!evt || evt.pointerId !== this.pointer.pointerId)) return;
+    if (cancelled && this.pointer.pointerId != null && evt && evt.pointerId != null && evt.pointerId !== this.pointer.pointerId) return;
+    var activePointerId = this.pointer.pointerId;
+    try {
+      if (activePointerId != null && this.canvas && typeof this.canvas.releasePointerCapture === "function") {
+        this.canvas.releasePointerCapture(activePointerId);
+      }
+    } catch (_) {}
     var dragged = this.pointer.dragged;
     var node = this.pointer.node;
     var mode = this.pointer.mode;
     this.pointer.down = false;
-    this.pointer.id = null;
+    this.pointer.pointerId = null;
     this.pointer.node = null;
     this.canvas.classList.remove("is-dragging");
 
@@ -2072,6 +2087,10 @@
         this.render();
       }
     }
+  };
+
+  ObservatoryGraph.prototype._handlePointerCancel = function (evt) {
+    this._handlePointerUp(evt);
   };
 
   ObservatoryGraph.prototype._handlePointerLeave = function () {

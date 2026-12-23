@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.9", "3.11", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit tests (zero-dependency stdlib)
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests -v
+
+      - name: Editable install (no deps)
+        run: python -m pip install --no-deps -e .
+
+      - name: CLI smoke test (search stats)
+        run: md-rag-search --stats --vault ./starter-vault
+
+      - name: CLI smoke test (audit)
+        run: md-rag-audit --vault ./starter-vault
+
+  test-numpy:
+    name: Test (ubuntu-latest / Python 3.13 + numpy)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install package with numpy extra
+        run: python -m pip install -e ".[numpy]"
+
+      - name: Run unit tests (numpy accelerated path)
+        run: python -m unittest discover -s tests -v
+
+  lint-and-build:
+    name: Lint and Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install lint and build tools
+        run: python -m pip install ruff build twine
+
+      - name: Run ruff check
+        run: ruff check src tests benchmarks
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Validate distributions with twine
+        run: twine check dist/*
+
+      - name: Verify required package data in wheel
+        run: |
+          python -c "
+          import glob, zipfile
+          wheels = glob.glob('dist/*.whl')
+          assert len(wheels) == 1, f'Expected 1 wheel, found {wheels}'
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          for required in ('local_md_rag/py.typed', 'local_md_rag/ui_assets/index.html', 'local_md_rag/ui_assets/theme-init.js'):
+              assert required in names, f'Missing {required} in {wheels[0]}'
+          print(f'Verified package data in {wheels[0]}')
+          "

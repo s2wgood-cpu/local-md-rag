@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import re
@@ -28,7 +29,17 @@ MAX_WORKLOG_ENTRIES = 8
 MAX_WORKLOG_PREVIEW_ENTRIES = 12
 
 ALLOWED_LOCAL_ORIGINS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
-ALLOWED_ASSET_NAMES: frozenset[str] = frozenset({"app.css", "app.js", "graph.js", "index.html"})
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'"
+)
+ALLOWED_ASSET_NAMES: frozenset[str] = frozenset(
+    {"app.css", "app.js", "graph.js", "index.html", "theme-init.js"}
+)
 ALLOWED_ASSET_EXTS: frozenset[str] = frozenset({".css", ".js", ".svg", ".ico"})
 
 _CONTENT_TYPES: Dict[str, str] = {
@@ -49,9 +60,14 @@ def _compact_preview(text: str, max_len: int = 200) -> str:
     return clean[: max_len - 1].rstrip() + "…"
 
 
-def _extract_active_state_bullets(raw_text: str) -> List[str]:
+def _extract_active_state_bullets(raw_text: str, vault_dir: Optional[Path] = None) -> List[str]:
     no_fence = auditor.FENCED_CODE_RE.sub("", raw_text)
-    m = log_append.STATE_SECTION_RE.search(no_fence)
+    if vault_dir is None:
+        section_re = log_append.STATE_SECTION_RE
+    else:
+        headings = config.get_active_state_headings(vault_dir=vault_dir)
+        section_re, _ = log_append._build_active_state_patterns(headings)
+    m = section_re.search(no_fence)
     if not m:
         return []
     bullets: List[str] = []
@@ -132,6 +148,7 @@ class VaultUIBackend:
         read_only: bool = False,
         embed_urls: Optional[Sequence[str]] = None,
         app_label: str = "local-md-rag",
+        auth_token: Optional[str] = None,
     ) -> None:
         self.vault_dir = Path(vault_dir).expanduser().resolve()
         self.db_path = Path(db_path).expanduser().resolve()
@@ -140,6 +157,9 @@ class VaultUIBackend:
             vault_dir=self.vault_dir,
         )
         self.read_only = bool(read_only)
+        self.auth_token: Optional[str] = (
+            (str(auth_token).strip() or None) if auth_token is not None else None
+        )
         self._explicit_embed_urls: Optional[List[str]] = (
             list(embed_urls) if embed_urls is not None else None
         )
@@ -428,7 +448,7 @@ class VaultUIBackend:
         raw_text = resolved.read_text(encoding="utf-8", errors="replace")
         parsed = search.parse_frontmatter_and_fields(raw_text, stem=resolved.stem)
         updated = str(parsed.get("updated") or "").strip() or _mtime_date_str(resolved)
-        active_state = _extract_active_state_bullets(raw_text)
+        active_state = _extract_active_state_bullets(raw_text, vault_dir=self.vault_dir)
 
         raw_sections = semantic.chunk_markdown_sections(
             raw_text,
@@ -462,7 +482,7 @@ class VaultUIBackend:
             "tags": list(parsed.get("tags") or []),
             "bytes": int(st.st_size),
             "chars": len(raw_text),
-            "tier": search.classify_tier(norm_rel)[0],
+            "tier": search.classify_tier(norm_rel, vault_dir=self.vault_dir)[0],
             "active_state": active_state,
             "sections": sections,
             "outlinks": outlinks,
@@ -488,7 +508,7 @@ class VaultUIBackend:
 
             parsed = search.parse_frontmatter_and_fields(raw_text, stem=resolved.stem)
             updated = str(parsed.get("updated") or "").strip() or _mtime_date_str(resolved)
-            active_state = _extract_active_state_bullets(raw_text)
+            active_state = _extract_active_state_bullets(raw_text, vault_dir=self.vault_dir)
 
             _, tail_txt = log_append._split_at_log_top(raw_text)
             matches = list(log_append.ENTRY_SEC_RE.finditer(tail_txt))
@@ -674,6 +694,8 @@ class VaultUIBackend:
         }
 
     def test_embed_endpoint(self, url: str = "", model: str = "") -> Dict[str, Any]:
+        if self.read_only:
+            raise PermissionError("Server is running in read-only mode")
         target_raw = str(url or "").strip() or (self.embed_urls[0] if self.embed_urls else "")
         if not target_raw:
             return {"ok": False, "url": "", "error": "No embedding URL configured"}
@@ -765,17 +787,50 @@ class _ObservatoryRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         if is_api:
             self.send_header("Cache-Control", "no-store")
 
-    def _send_json(self, payload: Dict[str, Any], status: int = HTTPStatus.OK) -> None:
+    def _send_json(
+        self,
+        payload: Dict[str, Any],
+        status: int = HTTPStatus.OK,
+        *,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(int(status))
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self._add_security_headers(is_api=True)
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _check_api_auth(self) -> bool:
+        expected = self.server.backend.auth_token
+        if not expected:
+            return True
+        expected_bytes = expected.encode("utf-8")
+
+        auth_hdr = self.headers.get("Authorization", "").strip()
+        if auth_hdr[:7].lower() == "bearer ":
+            bearer_cand = auth_hdr[7:].strip()
+            if bearer_cand and hmac.compare_digest(bearer_cand.encode("utf-8"), expected_bytes):
+                return True
+
+        token_hdr = self.headers.get("X-MD-RAG-Token", "").strip()
+        if token_hdr and hmac.compare_digest(token_hdr.encode("utf-8"), expected_bytes):
+            return True
+
+        self._send_json(
+            {"ok": False, "error": "Unauthorized: valid Bearer or X-MD-RAG-Token required"},
+            status=HTTPStatus.UNAUTHORIZED,
+            extra_headers={"WWW-Authenticate": "Bearer"},
+        )
+        return False
 
     def _send_file(self, fpath: Path, content_type: str) -> None:
         data = fpath.read_bytes()
@@ -878,6 +933,9 @@ class _ObservatoryRequestHandler(BaseHTTPRequestHandler):
             self._send_file(asset_file, ctype)
             return
 
+        if path.startswith("/api/") and not self._check_api_auth():
+            return
+
         try:
             if path == "/api/overview":
                 self._send_json(backend.get_overview())
@@ -938,11 +996,14 @@ class _ObservatoryRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         if not self._check_host_header():
             return
-        if not self._check_post_security():
-            return
 
         parsed = urlsplit(self.path)
         path = parsed.path
+        if path.startswith("/api/") and not self._check_api_auth():
+            return
+        if not self._check_post_security():
+            return
+
         body = self._read_json_body()
         if body is None:
             return
@@ -1016,8 +1077,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Additional private directory name to exclude (repeatable)",
     )
     parser.add_argument("--read-only", action="store_true", help="Disable mutating POST endpoints")
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("MD_RAG_UI_TOKEN", "").strip() or None,
+        help="Optional auth token required for all /api/* requests via Bearer or X-MD-RAG-Token (env: MD_RAG_UI_TOKEN)",
+    )
     parser.add_argument("--app-label", default="local-md-rag", help="UI header label")
     args = parser.parse_args(argv)
+
+    auth_token = (args.token or "").strip() or None
+    bind_host_norm = str(args.host or "").strip().lower().strip("[]")
+    if bind_host_norm not in ALLOWED_LOCAL_ORIGINS and not auth_token:
+        print(
+            f"WARNING: Binding to non-loopback host '{args.host}' without --token / MD_RAG_UI_TOKEN. "
+            "Recommend enabling --token and/or --read-only to protect your vault API.",
+            file=sys.stderr,
+        )
+        sys.stderr.flush()
 
     vault_dir = config.resolve_vault_dir(args.vault or None)
     db_path = config.resolve_db_path(vault_dir, args.db or None)
@@ -1027,6 +1103,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         private_dirs=args.private_dir or None,
         read_only=args.read_only,
         app_label=args.app_label,
+        auth_token=auth_token,
     )
 
     server = create_server(backend, host=args.host, port=args.port)

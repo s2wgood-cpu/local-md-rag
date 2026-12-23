@@ -389,8 +389,15 @@ def parse_frontmatter_and_fields(raw_text: str, stem: str = "") -> Dict[str, Any
     }
 
 
-def classify_tier(rel_path: str) -> Tuple[str, float]:
-    """Assign canonical tier and weight supporting both EN and KO vault layouts."""
+def classify_tier(
+    rel_path: str,
+    *,
+    vault_dir: Optional[Path] = None,
+    preset: Optional[str] = None,
+    conventions: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, float]:
+    """Assign canonical tier and weight using the resolved locale preset conventions."""
+    conv = conventions if conventions is not None else config.get_vault_conventions(vault_dir, preset=preset)
     rel = config.norm_nfc(rel_path).replace("\\", "/").lstrip("/")
     rel_low = rel.lower()
     parts = rel.split("/")
@@ -399,41 +406,48 @@ def classify_tier(rel_path: str) -> Tuple[str, float]:
     top = dir_parts[0] if dir_parts else ""
     top_low = top.lower()
 
+    raw_archive_markers = {config.norm_nfc(str(m)).lower() for m in conv.get("raw_archive_markers", ())}
+    standard_archive_markers = {
+        config.norm_nfc(str(m)).lower() for m in conv.get("standard_archive_markers", ())
+    }
+    archive_prefixes = tuple(config.norm_nfc(str(p)).lower() for p in conv.get("archive_prefixes", ()))
+    core_prefixes = tuple(config.norm_nfc(str(p)).lower() for p in conv.get("core_prefixes", ()))
+    core_index_paths = {config.norm_nfc(str(p)).lower() for p in conv.get("core_index_paths", ())}
+    core_top_dirs = {config.norm_nfc(str(d)).lower() for d in conv.get("core_top_dirs", ())}
+    knowledge_top_dirs = {config.norm_nfc(str(d)).lower() for d in conv.get("knowledge_top_dirs", ())}
+    catalog_subdirs = {config.norm_nfc(str(d)).lower() for d in conv.get("catalog_subdirs", ())}
+    project_top_dirs = {config.norm_nfc(str(d)).lower() for d in conv.get("project_top_dirs", ())}
+
     # 1. Raw archives
-    if ".raw_archives" in dir_parts_low or "_archive" in dir_parts_low or "_legacy_drafts" in dir_parts_low:
+    if any(p in raw_archive_markers for p in dir_parts_low):
         return ("raw_archive", 0.15)
 
-    # 2. Standard archives (EN & KO)
+    # 2. Standard archives
     if (
-        rel_low.startswith("work-logs/archive/")
-        or rel.startswith("작업-로그/아카이브/")
-        or "archive" in dir_parts_low
-        or "아카이브" in dir_parts
+        (archive_prefixes and rel_low.startswith(archive_prefixes))
+        or any(p in standard_archive_markers for p in dir_parts_low)
         or any(p == ".archive" or p.startswith(".archive") for p in dir_parts_low)
     ):
         return ("archive", 0.45)
 
     # 3. Active core canonical logs, rules, memory, docs index
     if (
-        rel_low.startswith("work-logs/projects/")
-        or rel.startswith("작업-로그/프로젝트/")
-        or rel_low in {"work-logs/00_index.md", "work-logs/index.md"}
-        or rel == "작업-로그/00_작업로그_종합_인덱스.md"
-        or top_low in {"rules", "memory", "admin", "dashboard"}
-        or top in {"규칙-및-가이드"}
+        (core_prefixes and rel_low.startswith(core_prefixes))
+        or rel_low in core_index_paths
+        or top_low in core_top_dirs
     ):
         return ("active_core", 3.4)
 
     # 4. Curated knowledge & MOC
-    if top_low in {"knowledge", "notes", "docs"} or top in {"지식노트", "00_지식노트"}:
-        if len(dir_parts) >= 2 and dir_parts[1] in {"catalog", "카탈로그"}:
+    if top_low in knowledge_top_dirs:
+        if len(dir_parts) >= 2 and dir_parts[1].lower() in catalog_subdirs:
             return ("catalog", 1.0)
         return ("active_knowledge", 2.8)
     if top_low == "moc":
         return ("moc", 2.0)
 
     # 5. Active project workspaces
-    if top_low in {"projects", "work-logs"} or top in {"프로젝트", "작업-로그"}:
+    if top_low in project_top_dirs:
         return ("active_project", 1.8)
 
     return ("other", 1.0)
@@ -586,11 +600,16 @@ def _walk_vault_markdown(
 
 
 def _index_single_file(
-    rel_path: str, resolved: Path, mtime: float, size: int
+    rel_path: str,
+    resolved: Path,
+    mtime: float,
+    size: int,
+    *,
+    conventions: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Tuple[Any, ...], Tuple[Any, ...]]:
     raw = resolved.read_text(encoding="utf-8", errors="replace")
     parsed = parse_frontmatter_and_fields(raw, stem=resolved.stem)
-    tier, tier_weight = classify_tier(rel_path)
+    tier, tier_weight = classify_tier(rel_path, conventions=conventions)
 
     meta_row = (
         rel_path,
@@ -745,10 +764,13 @@ def sync_index(
 
                 meta_rows: List[Tuple[Any, ...]] = []
                 fts_rows: List[Tuple[Any, ...]] = []
+                conventions = config.get_vault_conventions(resolved_vault)
                 for rp in to_upsert:
                     resolved, mtime, size = disk_files[rp]
                     try:
-                        m_row, f_row = _index_single_file(rp, resolved, mtime, size)
+                        m_row, f_row = _index_single_file(
+                            rp, resolved, mtime, size, conventions=conventions
+                        )
                     except OSError:
                         continue
                     meta_rows.append(m_row)
