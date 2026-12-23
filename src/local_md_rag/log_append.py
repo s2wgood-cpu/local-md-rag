@@ -230,9 +230,6 @@ def resolve_master(
             return validated
         raise ValueError(f"Target path does not resolve to an existing file in vault: {target}")
 
-    if p.exists() and p.is_file():
-        return _validate_path_in_vault(p, resolved_vault, private_dirs)
-
     _, proj_dir, _ = config.resolve_worklog_subdirs(resolved_vault, worklog_dir)
     cand = proj_dir / (raw_target if raw_target.endswith(".md") else f"{raw_target}.md")
     if cand.exists() and cand.is_file():
@@ -240,6 +237,10 @@ def resolve_master(
     matches = sorted(proj_dir.glob(f"*{raw_target}*.md")) if proj_dir.exists() else []
     if len(matches) == 1:
         return _validate_path_in_vault(matches[0], resolved_vault, private_dirs)
+    if not matches:
+        vault_candidate = resolved_vault / raw_target
+        if vault_candidate.exists() and vault_candidate.is_file():
+            return _validate_path_in_vault(vault_candidate, resolved_vault, private_dirs)
     available = [m.name for m in sorted(proj_dir.glob("*.md"))] if proj_dir.exists() else []
     raise FileNotFoundError(
         f"Cannot resolve project worklog '{target}' in {proj_dir} "

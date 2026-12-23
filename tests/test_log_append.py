@@ -313,6 +313,82 @@ class TestLogAppend(unittest.TestCase):
         tmp_files = list(self.vault.rglob("*.tmp"))
         self.assertEqual(tmp_files, [])
 
+    def test_resolve_master_ignores_same_name_file_in_external_cwd(self) -> None:
+        expected = log_append.init_project_log("sample-api", vault_dir=self.vault)
+        ext_cwd = Path(self._tmp.name) / "external-cwd"
+        ext_cwd.mkdir(parents=True)
+        (ext_cwd / "sample-api.md").write_text("# CWD shadow file\n", encoding="utf-8")
+        (ext_cwd / "only-in-cwd.md").write_text("# CWD only file\n", encoding="utf-8")
+        root_note = self.vault / "root-log.md"
+        root_note.write_text("# Root Log\n", encoding="utf-8")
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(ext_cwd)
+            resolved_with_ext = log_append.resolve_master("sample-api.md", vault_dir=self.vault)
+            resolved_slug = log_append.resolve_master("sample-api", vault_dir=self.vault)
+            self.assertEqual(resolved_with_ext.resolve(), expected.resolve())
+            self.assertEqual(resolved_slug.resolve(), expected.resolve())
+
+            # File only in external CWD must never resolve
+            with self.assertRaises(FileNotFoundError):
+                log_append.resolve_master("only-in-cwd.md", vault_dir=self.vault)
+
+            # File inside vault root still resolves when not in proj_dir
+            resolved_root = log_append.resolve_master("root-log.md", vault_dir=self.vault)
+            self.assertEqual(resolved_root.resolve(), root_note.resolve())
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_msvcrt_non_contention_raises_immediately_and_eacces_retries(self) -> None:
+        import errno
+        from types import SimpleNamespace
+
+        lock_path = self.vault / ".win.lock"
+
+        # 1. Non-contention errno (EBADF) must raise immediately without spinning
+        calls_bad = 0
+
+        def _lock_ebadf(fd: int, mode: int, nbytes: int) -> None:
+            nonlocal calls_bad
+            calls_bad += 1
+            raise OSError(errno.EBADF, "bad file descriptor")
+
+        fake_msvcrt_bad = SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=_lock_ebadf)
+        t0 = time.monotonic()
+        with mock.patch.object(locking, "_fcntl", None), mock.patch.object(
+            locking, "_msvcrt", fake_msvcrt_bad
+        ):
+            with self.assertRaises(OSError) as ctx:
+                with locking.file_lock(lock_path, timeout_s=2.0):
+                    pass
+        elapsed = time.monotonic() - t0
+        self.assertEqual(ctx.exception.errno, errno.EBADF)
+        self.assertEqual(calls_bad, 1)
+        self.assertLess(elapsed, 0.5)
+
+        # 2. Contention errno (EACCES) retries and succeeds
+        calls_retry = 0
+        unlocked = False
+
+        def _lock_retry(fd: int, mode: int, nbytes: int) -> None:
+            nonlocal calls_retry, unlocked
+            if mode == 0:
+                unlocked = True
+                return
+            calls_retry += 1
+            if calls_retry < 3:
+                raise OSError(errno.EACCES, "locked")
+
+        fake_msvcrt_retry = SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=_lock_retry)
+        with mock.patch.object(locking, "_fcntl", None), mock.patch.object(
+            locking, "_msvcrt", fake_msvcrt_retry
+        ):
+            with locking.file_lock(lock_path, shared=True, timeout_s=2.0):
+                pass
+        self.assertEqual(calls_retry, 3)
+        self.assertTrue(unlocked)
+
 
 if __name__ == "__main__":
     unittest.main()

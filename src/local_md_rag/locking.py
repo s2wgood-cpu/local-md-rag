@@ -21,11 +21,46 @@ except ImportError:
     _msvcrt = None  # type: ignore[assignment]
 
 
+_WINDOWS_LOCK_CONTENTION_ERRNOS = (errno.EACCES, errno.EDEADLK, errno.EAGAIN)
+
+
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
-        return True
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            process_query_limited_information = 0x1000
+            process_query_information = 0x0400
+            still_active = 259
+            error_access_denied = 5
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == error_access_denied:
+                    return True
+                handle = kernel32.OpenProcess(process_query_information, False, int(pid))
+                if not handle:
+                    return ctypes.get_last_error() == error_access_denied
+            try:
+                exit_code = wintypes.DWORD()
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return bool(ok and exit_code.value == still_active)
+            finally:
+                kernel32.CloseHandle(handle)
+        except (AttributeError, OSError):
+            return True
     try:
         os.kill(pid, 0)
         return True
@@ -87,7 +122,8 @@ def file_lock(
     """Acquire an advisory cross-platform lock on ``lock_path``.
 
     - POSIX: ``fcntl.flock`` (``LOCK_SH`` when ``shared=True`` else ``LOCK_EX``).
-    - Windows: ``msvcrt.locking`` on byte 0 of the lock file.
+    - Windows: ``msvcrt.locking`` on byte 0 of the lock file (always exclusive
+      even when ``shared=True``, which is strictly safe).
     - Fallback: atomic exclusive lockfile creation using ``os.O_CREAT | os.O_EXCL``
       with dead-PID and stale-timestamp recovery.
     """
@@ -127,10 +163,14 @@ def file_lock(
         return
 
     if _msvcrt is not None:
-        fh = open(path, "a+b")
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR)
         try:
-            fh.seek(0, os.SEEK_END)
-            if fh.tell() == 0:
+            fh = os.fdopen(fd, "r+b")
+        except Exception:
+            os.close(fd)
+            raise
+        try:
+            if os.fstat(fh.fileno()).st_size == 0:
                 fh.write(b"\0")
                 fh.flush()
             fh.seek(0)
@@ -139,6 +179,8 @@ def file_lock(
                     _msvcrt.locking(fh.fileno(), _msvcrt.LK_NBLCK, 1)
                     break
                 except OSError as exc:
+                    if exc.errno not in _WINDOWS_LOCK_CONTENTION_ERRNOS:
+                        raise
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError(f"Timed out waiting for lock: {path}") from exc

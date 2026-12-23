@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from . import __version__, auditor, config, log_append, search
 
 PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
 
 TOOLS_SPEC: List[Dict[str, Any]] = [
     {
@@ -40,6 +41,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "limit": {"type": "integer", "description": "Maximum section chunks to return (default 8)", "default": 8},
                 "active_only": {"type": "boolean", "description": "Exclude archive tiers", "default": False},
                 "folder": {"type": "string", "description": "Restrict search to a folder prefix", "default": ""},
+                "semantic": {"type": "boolean", "description": "Force semantic hybrid search on (true) or off (false)"},
                 "category": {"type": "string", "description": "Universal domain category filter/boost", "default": ""},
                 "category_only": {"type": "boolean", "description": "Strictly filter chunks to the specified category", "default": False},
             },
@@ -66,6 +68,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "description": "Optional heading substrings of superseded entries to move to _prev.md",
                 },
                 "agent": {"type": "string", "description": "Optional agent name", "default": ""},
+                "host": {"type": "string", "description": "Optional host/machine label", "default": ""},
             },
             "required": ["project", "title", "body"],
         },
@@ -144,6 +147,8 @@ def _dispatch_tool(
 
     if name == "search_chunks":
         query = str(arguments.get("query") or "")
+        sem_arg = arguments.get("semantic")
+        sem_flag = bool(sem_arg) if isinstance(sem_arg, bool) else None
         res = search.search_vault(
             query,
             vault_dir=vault_dir,
@@ -151,6 +156,7 @@ def _dispatch_tool(
             limit=_parse_limit(arguments, 8),
             active_only=bool(arguments.get("active_only", False)),
             folder=str(arguments.get("folder") or ""),
+            semantic=sem_flag,
             chunks=True,
             category=str(arguments.get("category") or ""),
             category_only=bool(arguments.get("category_only", False)),
@@ -176,6 +182,7 @@ def _dispatch_tool(
             state_add=state_add,
             demote=demote,
             agent=str(arguments.get("agent") or ""),
+            host=str(arguments.get("host") or ""),
             init_if_missing=True,
         )
         # Immediately refresh FTS5 index so subsequent searches see the new entry
@@ -233,10 +240,9 @@ def handle_request(
 
         if method == "initialize":
             client_proto = params.get("protocolVersion")
+            stripped_proto = client_proto.strip() if isinstance(client_proto, str) else ""
             proto_version = (
-                client_proto.strip()
-                if isinstance(client_proto, str) and client_proto.strip()
-                else PROTOCOL_VERSION
+                stripped_proto if stripped_proto in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
             )
             return {
                 "jsonrpc": "2.0",

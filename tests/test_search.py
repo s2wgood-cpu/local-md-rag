@@ -162,6 +162,69 @@ class TestSearchEngine(unittest.TestCase):
             self.assertGreaterEqual(res["count"], 1)
             self.assertTrue(res["results"][0]["line_range"].startswith("L"))
 
+    def test_preferred_embed_url_ttl_and_log_query_false_purity(self) -> None:
+        import sqlite3
+        import time
+
+        from local_md_rag import semantic
+
+        search.sync_index(self.vault, self.db, force=True, auto_sync_ttl=0.0)
+        conn = sqlite3.connect(str(self.db))
+        try:
+            semantic.ensure_semantic_schema(conn)
+            # Insert a dummy chunk so has_chunk_embeddings() returns True
+            conn.execute(
+                """
+                INSERT INTO chunk_embeddings
+                (rel_path, chunk_idx, heading, line_start, line_end, content, content_hash,
+                 tier, tier_weight, updated, dim, vec, top_category, cat_scores_json)
+                VALUES (?, 0, 'H', 1, 2, 'docker memory', 'h1', 'active_core', 3.4, '2026-12-20', 2, ?, 'infra', '{}')
+                """,
+                ("work-logs/projects/alpha-api.md", semantic.pack_f16([1.0, 0.0])),
+            )
+            conn.commit()
+
+            # log_query=False must write 0 last_embed_url entries
+            with mock.patch.object(
+                semantic,
+                "embed_query_fast",
+                return_value=([1.0, 0.0], "http://127.0.0.1:18002/v1/embeddings"),
+            ):
+                res = search.search_vault(
+                    "docker memory",
+                    vault_dir=self.vault,
+                    db_path=self.db,
+                    semantic=True,
+                    embed_urls=["http://127.0.0.1:18001", "http://127.0.0.1:18002"],
+                    log_query=False,
+                )
+            self.assertTrue(res["ok"])
+            row = conn.execute("SELECT value FROM meta_info WHERE key = 'last_embed_url'").fetchone()
+            self.assertIsNone(row)
+
+            # Sticky failover URL within TTL is returned; after 600s TTL it expires back to primary
+            primary = "http://127.0.0.1:18001/v1/embeddings"
+            backup = "http://127.0.0.1:18002/v1/embeddings"
+            search._persist_preferred_embed_url(conn, backup)
+            self.assertEqual(search._get_preferred_embed_url(conn, primary), backup)
+
+            conn.execute(
+                "INSERT OR REPLACE INTO meta_info (key, value) VALUES ('last_embed_url_ts', ?)",
+                (str(time.time() - (search.PREFERRED_URL_TTL_S + 5.0)),),
+            )
+            conn.commit()
+            self.assertEqual(search._get_preferred_embed_url(conn, primary), "")
+            # Same as primary does not expire
+            search._persist_preferred_embed_url(conn, primary)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta_info (key, value) VALUES ('last_embed_url_ts', ?)",
+                (str(time.time() - (search.PREFERRED_URL_TTL_S + 5.0)),),
+            )
+            conn.commit()
+            self.assertEqual(search._get_preferred_embed_url(conn, primary), primary)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

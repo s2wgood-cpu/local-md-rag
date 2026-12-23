@@ -310,6 +310,78 @@ class TestMcpServer(unittest.TestCase):
         self.assertFalse(by_id[9]["result"]["isError"])
         self.assertEqual(stats_payload["secret_vault_count"], 0)
 
+    def test_protocol_version_negotiation_and_optional_tool_args(self) -> None:
+        from local_md_rag import mcp_server
+
+        db_path = self.vault / ".local-md-rag" / "index.db"
+
+        # Supported protocol versions are echoed; unknown falls back to 2024-11-05
+        for client_ver, expected_ver in (
+            ("2025-03-26", "2025-03-26"),
+            ("2025-06-18", "2025-06-18"),
+            ("9999-01-01", "2024-11-05"),
+        ):
+            with self.subTest(client_ver=client_ver):
+                resp = mcp_server.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": client_ver},
+                    },
+                    vault_dir=self.vault,
+                    db_path=db_path,
+                )
+                self.assertEqual(resp["result"]["protocolVersion"], expected_ver)
+
+        # search_chunks forwards semantic: false cleanly
+        from unittest import mock
+
+        from local_md_rag import search as search_mod
+
+        with mock.patch.object(search_mod, "search_vault", wraps=search_mod.search_vault) as spy:
+            chk_resp = mcp_server.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_chunks",
+                        "arguments": {"query": "worker docker oom", "semantic": False},
+                    },
+                },
+                vault_dir=self.vault,
+                db_path=db_path,
+            )
+        chk_payload = json.loads(chk_resp["result"]["content"][0]["text"])
+        self.assertFalse(chk_resp["result"]["isError"])
+        self.assertIs(spy.call_args.kwargs.get("semantic"), False)
+        self.assertEqual(chk_payload["semantic_status"], "fallback:disabled")
+
+        # append_worklog forwards host cleanly
+        app_resp = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "append_worklog",
+                    "arguments": {
+                        "project": "demo",
+                        "title": "Host forwarding check",
+                        "body": "- **Change**: verified host label",
+                        "agent": "mcp-bot",
+                        "host": "build-box-01",
+                    },
+                },
+            },
+            vault_dir=self.vault,
+            db_path=db_path,
+        )
+        self.assertFalse(app_resp["result"]["isError"])
+        demo_txt = (self.vault / "work-logs" / "projects" / "demo.md").read_text(encoding="utf-8")
+        self.assertIn("**[Host]**: build-box-01", demo_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

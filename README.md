@@ -11,7 +11,7 @@ Works 100% offline with SQLite FTS5 out of the box — optionally upgrades to hy
 ## Why `local-md-rag`?
 
 - **Zero external pip dependencies**: 100% Python 3.9+ stdlib (`sqlite3`, `urllib`, `struct`, `json`). Optional `numpy` accelerates vector dot products when installed.
-- **Cross-platform (macOS / Linux / Windows)**: Safe file locking via `fcntl.flock` on POSIX and `msvcrt.locking` on Windows.
+- **Cross-platform (macOS / Linux / Windows)**: Safe file locking via `fcntl.flock` on POSIX and `msvcrt.locking` on Windows (always exclusive on Windows, which is strictly safe).
 - **Markdown as Single Source of Truth (SSOT)**: Delete `.local-md-rag/index.db` anytime and rebuild cleanly from plain Markdown files. Works standalone or inside an Obsidian vault.
 - **2-Tier Auto-Rotating Worklogs**: Prevents AI memory bloat automatically. Active logs keep a compact `## Active State` snapshot plus the newest 8 entries (`<= 18KB`); older entries rotate losslessly to `_prev.md` (Tier 1) and split into `_YYYY-MM.md` once `_prev.md` exceeds 50 entries or `80KB` (Tier 2).
 - **Bilingual English + Korean Hybrid FTS5**: Unicode NFC normalization, identifier splitting (`snake_case`, `kebab-case`, `camelCase`), Korean particle stripping + 2-grams, and multi-field BM25 weighting with tier and recency boosts.
@@ -144,6 +144,7 @@ md-rag-search --embed-sync --vault ./starter-vault
 
 ```bash
 # Filter strictly to a single universal domain category (infra, dev, incident, docs, product, research)
+# Note: --category-only matches notes/chunks indexed by --embed-sync
 md-rag-search "memory leak" --category incident --category-only --vault ./starter-vault
 
 # Force pure FTS5 even when an embedding endpoint is configured
@@ -165,18 +166,20 @@ md-rag-search "redis cache" --no-semantic --vault ./starter-vault
 | `MD_RAG_EMBED_API_KEY` | `""` | Optional Bearer token for embedding API |
 | `MD_RAG_EMBED_MODEL` | `""` | Optional `"model"` payload field (omitted if empty) |
 | `MD_RAG_EMBED_PROMPT_STYLE` | `plain` | `plain`, `embeddinggemma`, or `e5` |
-| `MD_RAG_EMBED_TIMEOUT_MS` | `800` | Query embedding timeout budget in milliseconds |
+| `MD_RAG_EMBED_TIMEOUT_MS` | `950` | Query embedding timeout budget in milliseconds |
 | `MD_RAG_NO_SEMANTIC` | `""` | Set to `1` to disable all semantic HTTP calls |
 | `MD_RAG_NO_LOG` | `""` | Set to `1` to disable query telemetry in `query_log` |
 
 ### Per-Vault Config (`.md-rag.json`)
 
-Optionally place a `.md-rag.json` file at the root of your vault to pin defaults without environment variables (CLI flags and env vars still take precedence):
+Optionally place a `.md-rag.json` file at the root of your vault to pin defaults without environment variables (CLI flags and env vars still take precedence). Leave `embed_url` / `embed_urls` omitted to stay 100% offline:
 
 ```json
 {
   "private_dirs": ["secrets", "personal-notes"],
   "worklog_dir": "work-logs",
+  "embed_url": "http://localhost:11434/v1",
+  "embed_urls": ["http://localhost:11434/v1", "http://localhost:18082"],
   "embed_model": "nomic-embed-text",
   "embed_prompt_style": "plain"
 }

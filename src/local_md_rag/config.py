@@ -24,7 +24,7 @@ DEFAULT_PRIVATE_DIRS: frozenset[str] = frozenset(
     )
 )
 
-DEFAULT_EMBED_TIMEOUT_MS = 800
+DEFAULT_EMBED_TIMEOUT_MS = 950
 DEFAULT_WORKLOG_DIRNAME = "work-logs"
 KO_WORKLOG_DIRNAME = "작업-로그"
 VAULT_CONFIG_FILENAME = ".md-rag.json"
@@ -188,6 +188,8 @@ def normalize_embed_endpoint(raw_url: str) -> str:
 def get_embed_urls(
     embed_urls: Optional[Sequence[str]] = None,
     preferred_url: str = "",
+    *,
+    vault_dir: Optional[Union[str, Path]] = None,
 ) -> List[str]:
     """Return ordered, deduplicated list of normalized embedding endpoint URLs."""
     raw_items: List[str] = []
@@ -200,6 +202,16 @@ def get_embed_urls(
             raw_items.extend(part.strip() for part in env_multi.split(",") if part.strip())
         elif env_single:
             raw_items.append(env_single)
+        else:
+            vault_cfg = load_vault_config(vault_dir)
+            cfg_multi = vault_cfg.get("embed_urls")
+            cfg_single = vault_cfg.get("embed_url")
+            if isinstance(cfg_multi, (list, tuple, set)):
+                raw_items.extend(str(u).strip() for u in cfg_multi if str(u).strip())
+            elif isinstance(cfg_multi, str) and cfg_multi.strip():
+                raw_items.extend(part.strip() for part in cfg_multi.split(",") if part.strip())
+            elif isinstance(cfg_single, str) and cfg_single.strip():
+                raw_items.append(cfg_single.strip())
 
     normalized: List[str] = []
     seen: Set[str] = set()

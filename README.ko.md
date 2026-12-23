@@ -11,7 +11,7 @@
 ## 핵심 특징
 
 - **외부 pip 의존성 0개**: Python 3.9+ 표준 라이브러리만으로 동작합니다(`numpy` 설치 시 벡터 내적 자동 가속).
-- **크로스 플랫폼 (macOS / Linux / Windows)**: POSIX `fcntl.flock` 및 Windows `msvcrt.locking` 기반 안전한 동시 쓰기 락을 제공합니다.
+- **크로스 플랫폼 (macOS / Linux / Windows)**: POSIX `fcntl.flock` 및 Windows `msvcrt.locking`(Windows에서는 항상 안전한 배타 락 사용) 기반 동시 쓰기 락을 제공합니다.
 - **마크다운 단일 정본(SSOT)**: `.local-md-rag/index.db`는 언제든 삭제하고 다시 생성할 수 있는 일회용 가속 캐시입니다. 단독 폴더는 물론 Obsidian 볼트에서도 그대로 사용할 수 있습니다.
 - **2단계 자동 회전(2-Tier Auto-Rotate) 작업로그**:
   - 상단 `## Active State` 스냅샷(`--state-add` 부분 갱신 / `--state` 전체 교체) + `<!-- LOG_TOP -->` 최신순 적재
@@ -147,7 +147,7 @@ md-rag-search --embed-sync --vault ./starter-vault
 
 ### 도메인 카테고리 엄격 필터링
 
-6개 범용 카테고리(`infra`, `dev`, `incident`, `docs`, `product`, `research` — 영문/한글 별칭 지원)로 엄격 필터링할 수 있습니다:
+6개 범용 카테고리(`infra`, `dev`, `incident`, `docs`, `product`, `research` — 영문/한글 별칭 지원)로 엄격 필터링할 수 있습니다(`--category-only`는 `--embed-sync`로 색인된 노트/청크만 매칭합니다):
 
 ```bash
 md-rag-search "메모리 누수" --category 장애 --category-only --vault ./starter-vault
@@ -169,18 +169,20 @@ md-rag-search "redis cache" --no-semantic --vault ./starter-vault
 | `MD_RAG_EMBED_API_KEY` | `""` | 선택형 Bearer 인증 키 |
 | `MD_RAG_EMBED_MODEL` | `""` | 선택형 JSON `"model"` 필드 |
 | `MD_RAG_EMBED_PROMPT_STYLE` | `plain` | `plain`, `embeddinggemma`, `e5` |
-| `MD_RAG_EMBED_TIMEOUT_MS` | `800` | 쿼리 임베딩 타임아웃(ms) |
+| `MD_RAG_EMBED_TIMEOUT_MS` | `950` | 쿼리 임베딩 타임아웃(ms) |
 | `MD_RAG_NO_SEMANTIC` | `""` | `1` 설정 시 모든 시맨틱 HTTP 호출 비활성화 |
 | `MD_RAG_NO_LOG` | `""` | `1` 설정 시 `query_log` 기록 비활성화 |
 
 ### 볼트별 설정 파일 (`.md-rag.json`)
 
-환경 변수 없이 볼트 루트에 `.md-rag.json`을 두어 기본값을 고정할 수 있습니다(CLI 인자 및 환경 변수가 항상 우선 적용됩니다):
+환경 변수 없이 볼트 루트에 `.md-rag.json`을 두어 기본값을 고정할 수 있습니다(CLI 인자 및 환경 변수가 항상 우선 적용됩니다). `embed_url` / `embed_urls`를 생략하면 기본 오프라인(외부 호출 0회)으로 동작합니다:
 
 ```json
 {
   "private_dirs": ["secrets", "personal-notes"],
   "worklog_dir": "work-logs",
+  "embed_url": "http://localhost:11434/v1",
+  "embed_urls": ["http://localhost:11434/v1", "http://localhost:18082"],
   "embed_model": "nomic-embed-text",
   "embed_prompt_style": "plain"
 }

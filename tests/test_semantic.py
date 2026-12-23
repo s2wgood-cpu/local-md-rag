@@ -615,6 +615,92 @@ class TestSemanticEngine(unittest.TestCase):
                 semantic._post_embeddings(self.base_url, "b" * 300, timeout_s=0.11)
         self.assertEqual(len(req_timeouts), 1)
 
+    def test_vault_config_embed_urls_and_env_precedence(self) -> None:
+        cfg_path = self.vault / ".md-rag.json"
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MD_RAG_EMBED_URL", None)
+            os.environ.pop("MD_RAG_EMBED_URLS", None)
+
+            # Omitted -> empty list (zero network calls by default)
+            self.assertEqual(config.get_embed_urls(vault_dir=self.vault), [])
+
+            # Single embed_url in .md-rag.json
+            cfg_path.write_text(
+                json.dumps({"embed_url": "http://127.0.0.1:11434/v1"}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                config.get_embed_urls(vault_dir=self.vault),
+                ["http://127.0.0.1:11434/v1/embeddings"],
+            )
+
+            # List embed_urls in .md-rag.json
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "embed_urls": [
+                            "http://127.0.0.1:11434/v1",
+                            "http://127.0.0.1:18082",
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                config.get_embed_urls(vault_dir=self.vault),
+                [
+                    "http://127.0.0.1:11434/v1/embeddings",
+                    "http://127.0.0.1:18082/v1/embeddings",
+                ],
+            )
+
+            # Comma-separated string embed_urls in .md-rag.json
+            cfg_path.write_text(
+                json.dumps({"embed_urls": "http://127.0.0.1:11434, http://127.0.0.1:18082/v1"}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                config.get_embed_urls(vault_dir=self.vault),
+                [
+                    "http://127.0.0.1:11434/v1/embeddings",
+                    "http://127.0.0.1:18082/v1/embeddings",
+                ],
+            )
+
+        # Env var overrides .md-rag.json
+        with mock.patch.dict(
+            os.environ,
+            {"MD_RAG_EMBED_URL": "http://127.0.0.1:19999"},
+            clear=False,
+        ):
+            os.environ.pop("MD_RAG_EMBED_URLS", None)
+            self.assertEqual(
+                config.get_embed_urls(vault_dir=self.vault),
+                ["http://127.0.0.1:19999/v1/embeddings"],
+            )
+
+    def test_two_url_timeout_split_reserves_budget_for_backup(self) -> None:
+        self.assertEqual(config.DEFAULT_EMBED_TIMEOUT_MS, 950)
+        captured: List[tuple[str, float]] = []
+
+        def _fake_post(endpoint: str, inputs: Any, timeout_s: float, **kwargs: Any) -> List[List[float]]:
+            captured.append((endpoint, float(timeout_s)))
+            raise TimeoutError("simulated timeout")
+
+        with mock.patch.object(semantic, "_post_embeddings", side_effect=_fake_post):
+            vec, status = semantic.embed_query_fast(
+                "memory leak",
+                embed_urls=["http://127.0.0.1:18001", "http://127.0.0.1:18002"],
+                timeout_ms=950,
+            )
+        self.assertIsNone(vec)
+        self.assertEqual(status, "timeout")
+        self.assertEqual(len(captured), 2)
+        first_timeout = captured[0][1]
+        second_timeout = captured[1][1]
+        self.assertLessEqual(first_timeout, 0.58)
+        self.assertGreaterEqual(second_timeout, 0.35)
+
 
 if __name__ == "__main__":
     unittest.main()

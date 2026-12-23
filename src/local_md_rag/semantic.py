@@ -602,7 +602,11 @@ def embed_query_fast(
     q_clean = config.norm_nfc(query or "").strip()
     if not q_clean:
         return (None, "empty_query")
-    urls = config.get_embed_urls(embed_urls=embed_urls, preferred_url=preferred_url)
+    urls = config.get_embed_urls(
+        embed_urls=embed_urls,
+        preferred_url=preferred_url,
+        vault_dir=vault_dir,
+    )
     if not urls:
         return (None, "no_urls")
 
@@ -618,11 +622,12 @@ def embed_query_fast(
         if remaining <= 0.03:
             return (None, "timeout")
         left_urls = len(urls) - idx
-        per_url_timeout = (
-            remaining
-            if left_urls <= 1
-            else min(remaining, max(0.55 if idx == 0 else 0.25, remaining / left_urls))
-        )
+        if left_urls <= 1:
+            per_url_timeout = remaining
+        elif idx == 0:
+            per_url_timeout = min(remaining, max(0.55, remaining - 0.38))
+        else:
+            per_url_timeout = min(remaining, max(0.25, remaining / left_urls))
         try:
             vecs = _post_embeddings(
                 endpoint,
@@ -655,8 +660,13 @@ def _embed_texts_with_failover(
     *,
     model: Optional[str] = None,
     api_key: Optional[str] = None,
+    vault_dir: Optional[Path] = None,
 ) -> Tuple[Optional[List[List[float]]], str, str]:
-    ordered = config.get_embed_urls(embed_urls=urls, preferred_url=preferred_url)
+    ordered = config.get_embed_urls(
+        embed_urls=urls,
+        preferred_url=preferred_url,
+        vault_dir=vault_dir,
+    )
     if not ordered:
         return (None, "", "no_urls")
     last_err = "no_endpoint"
@@ -765,7 +775,7 @@ def sync_embeddings(
     root_resolved = vault_dir.resolve()
     safe_batch = max(1, int(batch_size or 1))
     tier_filter = resolve_embed_tiers(tiers)
-    urls = config.get_embed_urls(embed_urls=embed_urls)
+    urls = config.get_embed_urls(embed_urls=embed_urls, vault_dir=root_resolved)
     private_dirs = config.get_private_dirs(vault_dir=root_resolved)
     resolved_prompt_style = config.get_embed_prompt_style(prompt_style, vault_dir=root_resolved)
     resolved_model = (
@@ -860,7 +870,13 @@ def sync_embeddings(
             for start in range(0, len(cat_prompts), safe_batch):
                 sub_prompts = cat_prompts[start : start + safe_batch]
                 vecs, used_url, _ = _embed_texts_with_failover(
-                    urls, preferred_url, sub_prompts, timeout_s, model=eff_model, api_key=api_key
+                    urls,
+                    preferred_url,
+                    sub_prompts,
+                    timeout_s,
+                    model=eff_model,
+                    api_key=api_key,
+                    vault_dir=root_resolved,
                 )
                 if vecs is not None:
                     preferred_url = used_url
@@ -868,7 +884,13 @@ def sync_embeddings(
                 else:
                     for sp in sub_prompts:
                         s_vecs, s_url, s_err = _embed_texts_with_failover(
-                            urls, preferred_url, [sp], timeout_s, model=eff_model, api_key=api_key
+                            urls,
+                            preferred_url,
+                            [sp],
+                            timeout_s,
+                            model=eff_model,
+                            api_key=api_key,
+                            vault_dir=root_resolved,
                         )
                         if s_vecs is not None:
                             preferred_url = s_url
@@ -1027,7 +1049,13 @@ def sync_embeddings(
                 sub_idx = pending_indices[start : start + safe_batch]
                 sub_prompts = pending_prompts[start : start + safe_batch]
                 vecs, used_url, _ = _embed_texts_with_failover(
-                    urls, preferred_url, sub_prompts, timeout_s, model=eff_model, api_key=api_key
+                    urls,
+                    preferred_url,
+                    sub_prompts,
+                    timeout_s,
+                    model=eff_model,
+                    api_key=api_key,
+                    vault_dir=root_resolved,
                 )
                 if vecs is not None:
                     preferred_url = used_url
@@ -1036,7 +1064,13 @@ def sync_embeddings(
                     paired_results = []
                     for ci, cp in zip(sub_idx, sub_prompts):
                         s_vecs, s_url, s_err = _embed_texts_with_failover(
-                            urls, preferred_url, [cp], timeout_s, model=eff_model, api_key=api_key
+                            urls,
+                            preferred_url,
+                            [cp],
+                            timeout_s,
+                            model=eff_model,
+                            api_key=api_key,
+                            vault_dir=root_resolved,
                         )
                         if s_vecs is not None:
                             preferred_url = s_url

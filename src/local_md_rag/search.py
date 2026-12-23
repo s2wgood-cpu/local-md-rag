@@ -1470,12 +1470,47 @@ def _format_usage_report(usage: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _get_preferred_embed_url(conn: sqlite3.Connection) -> str:
+PREFERRED_URL_TTL_S = 600.0
+
+
+def _get_preferred_embed_url(conn: sqlite3.Connection, default_primary_url: str = "") -> str:
     try:
         row = conn.execute("SELECT value FROM meta_info WHERE key = 'last_embed_url'").fetchone()
-        return str(row[0]).strip() if row and row[0] else ""
+        stored = str(row[0]).strip() if row and row[0] else ""
+        if not stored:
+            return ""
+        norm_primary = config.normalize_embed_endpoint(default_primary_url) if default_primary_url else ""
+        norm_stored = config.normalize_embed_endpoint(stored)
+        if norm_primary and norm_stored != norm_primary:
+            row_ts = conn.execute("SELECT value FROM meta_info WHERE key = 'last_embed_url_ts'").fetchone()
+            if not row_ts or not row_ts[0]:
+                return ""
+            try:
+                ts = float(row_ts[0])
+            except ValueError:
+                return ""
+            if (time.time() - ts) >= PREFERRED_URL_TTL_S:
+                return ""
+        return stored
     except sqlite3.OperationalError:
         return ""
+
+
+def _persist_preferred_embed_url(conn: sqlite3.Connection, url: str) -> None:
+    if not url:
+        return
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO meta_info (key, value) VALUES ('last_embed_url', ?)",
+            (url,),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta_info (key, value) VALUES ('last_embed_url_ts', ?)",
+            (str(time.time()),),
+        )
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
 
 
 def _get_category_allowed_paths(conn: sqlite3.Connection, resolved_cat: str) -> Set[str]:
@@ -1543,7 +1578,7 @@ def search_vault(
     safe_limit = max(1, min(100, int(limit or 8)))
     folder_clean = config.norm_nfc((folder or "").strip().strip("/\\").replace("\\", "/"))
     resolved_cat = sem.resolve_category(category) if category else None
-    configured_urls = config.get_embed_urls(embed_urls=embed_urls)
+    configured_urls = config.get_embed_urls(embed_urls=embed_urls, vault_dir=resolved_vault)
     semantic_allowed = not config.is_semantic_disabled(semantic)
     allowed_set: Optional[Set[str]] = (
         {config.norm_nfc(p).replace("\\", "/").lstrip("/") for p in allowed_paths}
@@ -1620,7 +1655,8 @@ def search_vault(
             fts_rank_map = {str(it["rel_path"]): idx for idx, it in enumerate(fts_results)}
             used_hybrid_chunks = False
             if can_query_embed:
-                pref_url = _get_preferred_embed_url(conn)
+                default_primary = configured_urls[0] if configured_urls else ""
+                pref_url = _get_preferred_embed_url(conn, default_primary)
                 q_vec, url_or_err = sem.embed_query_fast(
                     query,
                     embed_urls=configured_urls,
@@ -1629,6 +1665,8 @@ def search_vault(
                     vault_dir=resolved_vault,
                 )
                 if q_vec is not None:
+                    if log_query and not config.is_query_log_disabled(log_query):
+                        _persist_preferred_embed_url(conn, url_or_err)
                     sem_chunks = sem.search_semantic_chunks(
                         conn,
                         q_vec,
@@ -1745,7 +1783,8 @@ def search_vault(
                     semantic_status = "skipped_fts_strong"
                 results = fts_results[:safe_limit]
             else:
-                pref_url = _get_preferred_embed_url(conn)
+                default_primary = configured_urls[0] if configured_urls else ""
+                pref_url = _get_preferred_embed_url(conn, default_primary)
                 q_vec, url_or_err = sem.embed_query_fast(
                     query,
                     embed_urls=configured_urls,
@@ -1758,6 +1797,8 @@ def search_vault(
                     semantic_fallback = url_or_err
                     results = fts_results[:safe_limit]
                 else:
+                    if log_query and not config.is_query_log_disabled(log_query):
+                        _persist_preferred_embed_url(conn, url_or_err)
                     sem_chunks = sem.search_semantic_chunks(
                         conn,
                         q_vec,
