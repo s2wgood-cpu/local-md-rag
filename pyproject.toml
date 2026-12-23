@@ -53,6 +53,10 @@ md-rag-search = "local_md_rag.search:main"
 md-rag-log = "local_md_rag.log_append:main"
 md-rag-audit = "local_md_rag.auditor:main"
 md-rag-mcp = "local_md_rag.mcp_server:main"
+md-rag-ui = "local_md_rag.web_ui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+local_md_rag = ["ui_assets/*"]

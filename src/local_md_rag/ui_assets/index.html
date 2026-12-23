@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>AI Memory Observatory</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("mdrag-theme");
+        var prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+        var theme = (saved === "light" || saved === "dark") ? saved : (prefersLight ? "light" : "dark");
+        document.documentElement.setAttribute("data-theme", theme);
+        document.documentElement.style.colorScheme = theme;
+      } catch (e) {
+        document.documentElement.setAttribute("data-theme", "dark");
+        document.documentElement.style.colorScheme = "dark";
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="./assets/app.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <a id="parent-home-link" class="pill pill-parent-link" href="/" hidden title="Back to Dashboard">← Dashboard</a>
+        <button type="button" class="brand" id="btn-brand" aria-label="Go to Knowledge graph">
+          <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="9.2" stroke="currentColor" stroke-width="1.2" opacity="0.28"></circle>
+            <line x1="7" y1="15.5" x2="12" y2="6.5" stroke="currentColor" stroke-width="1.3" opacity="0.65"></line>
+            <line x1="12" y1="6.5" x2="17.5" y2="14.5" stroke="currentColor" stroke-width="1.3" opacity="0.65"></line>
+            <line x1="7" y1="15.5" x2="17.5" y2="14.5" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2 2" opacity="0.55"></line>
+            <circle cx="12" cy="6.5" r="2.2" fill="currentColor"></circle>
+            <circle cx="7" cy="15.5" r="1.8" fill="currentColor" opacity="0.9"></circle>
+            <circle cx="17.5" cy="14.5" r="1.8" fill="var(--teal)"></circle>
+          </svg>
+          <span class="brand-text">
+            <span class="brand-name" id="app-label">Memory Observatory</span>
+          </span>
+        </button>
+        <span class="pill pill-vault" id="vault-pill" title="Active vault">Loading vault…</span>
+        <span class="pill pill-shield" id="privacy-pill" title="Private directories excluded from indexing and API">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            <path d="m9 12 2 2 4-4"></path>
+          </svg>
+          <span id="privacy-pill-text">0 Private Leaks</span>
+        </span>
+      </div>
+
+      <form class="topbar-search" id="global-search-form" role="search" autocomplete="off">
+        <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8"></circle>
+          <path d="m21 21-4.3-4.3"></path>
+        </svg>
+        <input
+          type="search"
+          id="global-search-input"
+          class="search-input"
+          placeholder="Search AI memory, sections, or highlight graph..."
+          aria-label="Search AI memory"
+        >
+        <button type="button" class="search-clear" id="global-search-clear" hidden aria-label="Clear search">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6 6 18"></path>
+            <path d="m6 6 12 12"></path>
+          </svg>
+        </button>
+        <kbd class="search-kbd" aria-hidden="true">⌘K</kbd>
+      </form>
+
+      <div class="topbar-right">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-sync">
+          <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+            <path d="M3 3v5h5"></path>
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+            <path d="M16 16h5v5"></path>
+          </svg>
+          <span>Sync index</span>
+        </button>
+        <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Toggle theme (T)">
+          <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+        </button>
+        <button type="button" class="icon-btn" id="btn-shortcuts" aria-label="Keyboard shortcuts" title="Shortcuts (?)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"></circle>
+            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
+            <path d="M12 17h.01"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="shell">
+      <nav class="rail" aria-label="Primary navigation">
+        <div class="rail-nav" role="tablist" aria-orientation="vertical">
+          <button type="button" class="rail-item is-active" data-view="graph" role="tab" aria-selected="true" aria-controls="view-graph">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="6" cy="18" r="2.5"></circle>
+              <circle cx="18" cy="6" r="2.5"></circle>
+              <circle cx="18" cy="18" r="2.5"></circle>
+              <circle cx="6" cy="6" r="2.5"></circle>
+              <path d="M8.5 6h7M6 8.5v7M8 16l8-8"></path>
+            </svg>
+            <span class="rail-label">Knowledge graph</span>
+          </button>
+          <button type="button" class="rail-item" data-view="search" role="tab" aria-selected="false" aria-controls="view-search">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"></circle>
+              <path d="m20 20-3.5-3.5"></path>
+              <path d="M8 11h6M11 8v6"></path>
+            </svg>
+            <span class="rail-label">Search &amp; chunks</span>
+          </button>
+          <button type="button" class="rail-item" data-view="worklogs" role="tab" aria-selected="false" aria-controls="view-worklogs">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
+              <path d="M8 7h8M8 11h6"></path>
+            </svg>
+            <span class="rail-label">Active state &amp; logs</span>
+            <span class="rail-badge" id="badge-rotation" hidden>0</span>
+          </button>
+          <button type="button" class="rail-item" data-view="health" role="tab" aria-selected="false" aria-controls="view-health">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+            </svg>
+            <span class="rail-label">Vault health</span>
+            <span class="rail-badge rail-badge-warn" id="badge-health" hidden>0</span>
+          </button>
+          <button type="button" class="rail-item" data-view="mcp" role="tab" aria-selected="false" aria-controls="view-mcp">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="4" width="16" height="16" rx="2"></rect>
+              <rect x="9" y="9" width="6" height="6"></rect>
+              <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"></path>
+            </svg>
+            <span class="rail-label">Agent &amp; MCP setup</span>
+          </button>
+        </div>
+
+        <div class="rail-telemetry" aria-label="Vault telemetry summary">
+          <div class="telemetry-row">
+            <span class="telemetry-key">Notes</span>
+            <span class="telemetry-val mono" id="tel-notes">—</span>
+          </div>
+          <div class="telemetry-row">
+            <span class="telemetry-key">Chunks</span>
+            <span class="telemetry-val mono" id="tel-chunks">—</span>
+          </div>
+          <div class="telemetry-row">
+            <span class="telemetry-key">Health</span>
+            <span class="telemetry-val" id="tel-health">—</span>
+          </div>
+          <div class="telemetry-row">
+            <span class="telemetry-key">Embeddings</span>
+            <span class="telemetry-val telemetry-embed">
+              <span class="status-dot" id="tel-embed-dot" aria-hidden="true"></span>
+              <span id="tel-embed-text">—</span>
+            </span>
+          </div>
+          <div class="telemetry-meta mono" id="tel-sync">Last sync: —</div>
+        </div>
+      </nav>
+
+      <main class="stage" id="stage">
+        <section class="view view-graph is-active" id="view-graph" role="tabpanel" aria-label="Knowledge graph">
+          <canvas id="graph-canvas" aria-label="Interactive knowledge graph canvas"></canvas>
+
+          <div class="graph-overlay graph-top-left">
+            <div class="floating-pill" id="ego-pill" hidden>
+              <span class="ego-label" id="ego-label">Focused neighborhood</span>
+              <button type="button" class="pill-btn" id="btn-ego-expand" title="Toggle 1-hop or 2-hop">2-hop</button>
+              <button type="button" class="pill-btn pill-btn-primary" id="btn-ego-exit">Back to full graph</button>
+            </div>
+
+            <div class="floating-pill search-trace-bar" id="search-trace-bar" hidden>
+              <span class="trace-dot" aria-hidden="true"></span>
+              <span id="search-trace-text">0 matches</span>
+              <button type="button" class="pill-btn" id="btn-trace-prev" aria-label="Previous match">Prev</button>
+              <button type="button" class="pill-btn" id="btn-trace-next" aria-label="Next match">Next</button>
+              <button type="button" class="pill-btn" id="btn-trace-fit">Fit matches</button>
+              <button type="button" class="pill-btn" id="btn-trace-clear" aria-label="Clear highlight">Clear</button>
+            </div>
+          </div>
+
+          <div class="graph-overlay graph-top-right">
+            <div class="floating-bar">
+              <div class="segmented" role="group" aria-label="Color nodes by">
+                <button type="button" class="seg-btn is-active" data-color-by="tier">Tier</button>
+                <button type="button" class="seg-btn" data-color-by="category">Category</button>
+              </div>
+              <span class="bar-divider" aria-hidden="true"></span>
+              <label class="chip-toggle">
+                <input type="checkbox" id="opt-archives" checked>
+                <span>Archives</span>
+              </label>
+              <label class="chip-toggle">
+                <input type="checkbox" id="opt-bridges" checked>
+                <span>Semantic bridges</span>
+              </label>
+              <label class="chip-toggle">
+                <input type="checkbox" id="opt-orphans" checked>
+                <span>Orphans</span>
+              </label>
+              <label class="chip-toggle">
+                <input type="checkbox" id="opt-labels" checked>
+                <span>Labels</span>
+              </label>
+              <span class="bar-divider" aria-hidden="true"></span>
+              <button type="button" class="pill-btn" id="btn-physics-popover" aria-expanded="false" aria-controls="physics-popover">
+                Physics
+              </button>
+            </div>
+
+            <div class="physics-popover" id="physics-popover" hidden>
+              <div class="popover-row">
+                <div class="popover-label">
+                  <span>Repulsion</span>
+                  <span class="mono" id="val-repulsion">260</span>
+                </div>
+                <input type="range" id="range-repulsion" min="60" max="600" step="10" value="260">
+              </div>
+              <div class="popover-row">
+                <div class="popover-label">
+                  <span>Link distance</span>
+                  <span class="mono" id="val-distance">92</span>
+                </div>
+                <input type="range" id="range-distance" min="40" max="200" step="4" value="92">
+              </div>
+              <div class="popover-row">
+                <div class="popover-label">
+                  <span>Min bridge similarity</span>
+                  <span class="mono" id="val-bridge-sim">0.78</span>
+                </div>
+                <input type="range" id="range-bridge-sim" min="0.72" max="0.92" step="0.01" value="0.78">
+              </div>
+              <div class="popover-footer">
+                <span class="popover-hint" id="graph-meta-stats">0 nodes · 0 links</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="graph-overlay graph-bottom-left">
+            <div class="legend-bar" id="graph-legend" role="group" aria-label="Graph color legend"></div>
+          </div>
+
+          <div class="graph-overlay graph-bottom-right">
+            <div class="floating-bar">
+              <button type="button" class="pill-btn" id="btn-physics-toggle">Pause physics</button>
+              <button type="button" class="pill-btn" id="btn-graph-reheat" title="Re-heat layout">Re-heat</button>
+              <button type="button" class="pill-btn" id="btn-graph-fit" title="Fit view (F)">Fit view</button>
+              <span class="bar-divider" aria-hidden="true"></span>
+              <button type="button" class="icon-btn icon-btn-sm" id="btn-zoom-out" aria-label="Zoom out">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                  <path d="M5 12h14"></path>
+                </svg>
+              </button>
+              <span class="zoom-readout mono" id="zoom-readout">100%</span>
+              <button type="button" class="icon-btn icon-btn-sm" id="btn-zoom-in" aria-label="Zoom in">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                  <path d="M12 5v14M5 12h14"></path>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="graph-tooltip" id="graph-tooltip" hidden role="tooltip"></div>
+          <div class="graph-status" id="graph-status" hidden></div>
+        </section>
+
+        <section class="view view-page" id="view-search" role="tabpanel" aria-label="Search and chunks" hidden>
+          <div class="page-inner">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title">Search &amp; chunks</h1>
+                <p class="page-desc">Simulate exact AI memory retrieval and inspect token savings compared to loading full notes.</p>
+              </div>
+            </div>
+
+            <form class="panel search-controls" id="sim-search-form" autocomplete="off">
+              <div class="sim-query-row">
+                <input
+                  type="search"
+                  id="sim-query"
+                  class="input input-lg"
+                  placeholder="Enter a natural query or keyword..."
+                  aria-label="Retrieval query"
+                >
+                <button type="submit" class="btn btn-primary">Run retrieval</button>
+              </div>
+              <div class="sim-filters">
+                <div class="field-inline">
+                  <span class="field-label">Mode</span>
+                  <div class="segmented" role="group" aria-label="Retrieval granularity">
+                    <button type="button" class="seg-btn is-active" data-sim-chunks="1">Precision chunks</button>
+                    <button type="button" class="seg-btn" data-sim-chunks="0">Documents</button>
+                  </div>
+                </div>
+                <label class="field-inline">
+                  <span class="field-label">Hybrid</span>
+                  <select class="select" id="sim-semantic">
+                    <option value="auto">Auto</option>
+                    <option value="1">Force semantic</option>
+                    <option value="0">FTS5 only</option>
+                  </select>
+                </label>
+                <label class="field-inline">
+                  <span class="field-label">Category</span>
+                  <select class="select" id="sim-category">
+                    <option value="">All categories</option>
+                  </select>
+                </label>
+                <label class="check-inline">
+                  <input type="checkbox" id="sim-active-only">
+                  <span>Active only</span>
+                </label>
+                <label class="check-inline">
+                  <input type="checkbox" id="sim-category-only">
+                  <span>Strict category only</span>
+                </label>
+              </div>
+            </form>
+
+            <div class="panel savings-panel" id="savings-panel" hidden>
+              <div class="savings-head">
+                <div class="savings-stats">
+                  <span class="savings-highlight mono" id="savings-pct">Saved 0% tokens</span>
+                  <span class="muted" id="savings-detail">—</span>
+                </div>
+                <div class="savings-badges">
+                  <span class="badge mono" id="sim-elapsed">—</span>
+                  <span class="badge" id="sim-mode-badge">—</span>
+                  <span class="badge" id="sim-semantic-badge">—</span>
+                </div>
+              </div>
+              <div class="meter-track" aria-label="Token savings comparison">
+                <div class="meter-fill" id="savings-fill" style="width: 0%"></div>
+              </div>
+              <div class="meter-legend mono">
+                <span id="savings-returned">Injected: —</span>
+                <span id="savings-full">Full notes: —</span>
+              </div>
+            </div>
+
+            <div class="results-list" id="search-results">
+              <div class="empty-state">
+                <p class="empty-title">Ready to simulate retrieval</p>
+                <p class="empty-desc">Run a query above to inspect matching chunks, cosine scores, line ranges, and token efficiency.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="view view-page" id="view-worklogs" role="tabpanel" aria-label="Active state and worklogs" hidden>
+          <div class="page-inner">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title">Active state &amp; logs</h1>
+                <p class="page-desc">Monitor rolling project memory, active state summaries, and safe rotation thresholds.</p>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-worklogs">Refresh</button>
+            </div>
+            <div class="worklog-grid" id="worklog-list">
+              <div class="empty-state">
+                <p class="empty-title">Loading worklogs…</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="view view-page" id="view-health" role="tabpanel" aria-label="Vault health" hidden>
+          <div class="page-inner">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title">Vault health</h1>
+                <p class="page-desc">Read-only structural audit checking orphan notes, broken wikilinks, oversized logs, and ordering.</p>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-rerun-audit">Re-run audit</button>
+            </div>
+
+            <div class="panel health-banner" id="health-banner">
+              <div class="health-status-block">
+                <span class="health-indicator" id="health-indicator"></span>
+                <div>
+                  <div class="health-title" id="health-title">Checking vault health…</div>
+                  <div class="muted small" id="health-timestamp">—</div>
+                </div>
+              </div>
+              <span class="badge mono" id="health-read-only">Read-only check</span>
+            </div>
+
+            <div class="metric-grid" id="health-metrics"></div>
+            <div class="audit-sections" id="health-issues"></div>
+          </div>
+        </section>
+
+        <section class="view view-page" id="view-mcp" role="tabpanel" aria-label="Agent and MCP setup" hidden>
+          <div class="page-inner">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title">Agent &amp; MCP setup</h1>
+                <p class="page-desc">Connect local AI coding assistants via MCP and verify your embedding endpoint latency.</p>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h2 class="panel-title">Client configuration</h2>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-copy-mcp">Copy JSON</button>
+              </div>
+              <div class="tab-bar" id="mcp-tabs" role="tablist" aria-label="MCP client selector"></div>
+              <div class="mcp-hint muted small" id="mcp-path-hint">Select a client to view configuration path hint.</div>
+              <pre class="code-block mono" id="mcp-json-output"><code>Loading MCP configurations…</code></pre>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h2 class="panel-title">Embedding endpoint tester</h2>
+                <span class="badge" id="embed-test-badge" hidden>—</span>
+              </div>
+              <form class="embed-form" id="embed-test-form">
+                <label class="field-stack">
+                  <span class="field-label">Server URL</span>
+                  <input type="text" class="input mono" id="embed-url" placeholder="Local embedding server URL">
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Model</span>
+                  <input type="text" class="input mono" id="embed-model" placeholder="Embedding model name">
+                </label>
+                <div class="embed-action">
+                  <button type="submit" class="btn btn-secondary" id="btn-test-embed">Test connection</button>
+                </div>
+              </form>
+              <div class="embed-result mono" id="embed-test-result" hidden></div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <aside class="inspector" id="inspector" aria-label="Memory inspector" hidden>
+        <div class="inspector-head">
+          <div class="inspector-title-wrap">
+            <h2 class="inspector-title" id="insp-title">Select a note</h2>
+            <div class="inspector-path-row">
+              <code class="inspector-path mono" id="insp-path"></code>
+              <button type="button" class="text-btn" id="btn-insp-copy-path">Copy path</button>
+            </div>
+          </div>
+          <button type="button" class="icon-btn icon-btn-sm" id="btn-insp-close" aria-label="Close inspector">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12"></path>
+            </svg>
+          </button>
+        </div>
+
+        <div class="inspector-meta" id="insp-meta"></div>
+
+        <div class="inspector-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-insp-locate">Locate on graph</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-insp-focus">Focus neighborhood</button>
+        </div>
+
+        <div class="inspector-body" id="insp-body"></div>
+      </aside>
+    </div>
+  </div>
+
+  <dialog id="dialog-demote" class="dialog" closedby="any" aria-labelledby="dialog-demote-title">
+    <form method="dialog" class="dialog-inner">
+      <h2 class="dialog-title" id="dialog-demote-title">Demote entry to archive</h2>
+      <p class="dialog-body" id="dialog-demote-desc">This moves the selected worklog entry out of active memory into its project archive.</p>
+      <div class="dialog-detail mono" id="dialog-demote-detail"></div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary">Cancel</button>
+        <button type="button" id="btn-confirm-demote" class="btn btn-danger">Demote to archive</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dialog-sync" class="dialog" closedby="any" aria-labelledby="dialog-sync-title">
+    <form method="dialog" class="dialog-inner">
+      <h2 class="dialog-title" id="dialog-sync-title">Sync search index</h2>
+      <p class="dialog-body">Refresh the local SQLite FTS5 index from vault Markdown files. Optionally update semantic embeddings for changed notes.</p>
+      <div class="dialog-actions dialog-actions-stack">
+        <button type="button" id="btn-sync-fts" class="btn btn-primary">Quick FTS5 sync</button>
+        <button type="button" id="btn-sync-embed" class="btn btn-secondary">Sync + update embeddings</button>
+        <button type="submit" value="cancel" class="btn btn-ghost">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dialog-shortcuts" class="dialog" closedby="any" aria-labelledby="dialog-shortcuts-title">
+    <div class="dialog-inner">
+      <div class="dialog-head-row">
+        <h2 class="dialog-title" id="dialog-shortcuts-title">Keyboard shortcuts</h2>
+        <button type="button" class="icon-btn icon-btn-sm" id="btn-close-shortcuts" aria-label="Close shortcuts">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="shortcuts-list">
+        <div class="shortcut-row"><span>Focus global search</span><kbd>⌘K / /</kbd></div>
+        <div class="shortcut-row"><span>Switch views</span><kbd>1 – 5</kbd></div>
+        <div class="shortcut-row"><span>Pause / resume graph physics</span><kbd>Space</kbd></div>
+        <div class="shortcut-row"><span>Fit graph to viewport</span><kbd>F</kbd></div>
+        <div class="shortcut-row"><span>Toggle dark / light theme</span><kbd>T</kbd></div>
+        <div class="shortcut-row"><span>Open this guide</span><kbd>?</kbd></div>
+        <div class="shortcut-row"><span>Close drawer or clear focus</span><kbd>Esc</kbd></div>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="toast-container" id="toast-container" aria-live="polite" aria-atomic="false"></div>
+
+  <script src="./assets/graph.js" defer></script>
+  <script src="./assets/app.js" defer></script>
+</body>
+</html>

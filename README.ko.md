@@ -54,6 +54,9 @@ md-rag-log --vault ./starter-vault -m sample-api \
   -t "DB 커넥션 풀 상한 설정" --agent "claude-code" \
   --state-add '- **DB Pool**: 최대 20개 연결, 타임아웃 5초' \
   -b $'- **변경**: SQLAlchemy pool_size=20, pool_timeout=5 설정\n- **함정(Gotcha)**: 트래픽 급증 시 유휴 연결 누수 방지 필요\n- **검증**: 스테이징 부하 테스트에서 활성 연결 14개 안정 유지'
+
+# 6. 로컬 AI 메모리 관측소 & 인터랙티브 지식 그래프 UI 실행
+md-rag-ui --vault ./starter-vault --open
 ```
 
 ### 방법 B: 무설치 실행 (`PYTHONPATH=src`)
@@ -63,7 +66,38 @@ PYTHONPATH=src python3 -m local_md_rag.search "oom memory" --vault ./starter-vau
 PYTHONPATH=src python3 -m local_md_rag.auditor --vault ./starter-vault
 PYTHONPATH=src python3 -m local_md_rag.log_append --vault ./starter-vault --help
 PYTHONPATH=src python3 -m local_md_rag.mcp_server --vault ./starter-vault
+PYTHONPATH=src python3 -m local_md_rag.web_ui --vault ./starter-vault --open
 ```
+
+---
+
+## CLI 명령어
+
+| 명령어 | 설명 |
+| :--- | :--- |
+| `md-rag-search` | 오프라인 SQLite FTS5 및 선택형 하이브리드 벡터 검색 (`--chunks`, `--stats`, `--embed-sync`) |
+| `md-rag-log` | 파일 락 기반 최신순 작업로그 적재 (`## Active State` + 2단계 자동 회전) |
+| `md-rag-audit` | 읽기 전용 볼트 위생 감사 (고아 노트, 깨진 링크, 비대화, 순서 위반) |
+| `md-rag-mcp` | 외부 의존성 없는 stdio JSON-RPC 2.0 MCP 서버 |
+| `md-rag-ui` | 로컬 AI 메모리 관측소 & 인터랙티브 지식 그래프 웹 UI |
+
+---
+
+## `md-rag-ui` — 로컬 AI 메모리 관측소
+
+단 한 줄 명령으로 볼트 전체를 시각화하는 오프라인 우선 웹 UI를 실행할 수 있습니다:
+
+```bash
+md-rag-ui --vault /path/to/vault --open
+```
+
+- **Obsidian 스타일 60fps 인터랙티브 Canvas 포스 그래프**: 위키링크와 **Semantic Bridges**(링크되지 않았지만 의미적으로 유사한 노트를 연결하는 점선 엣지), 이웃 집중(ego focus), 물리 파라미터 조절, 티어/카테고리 색상을 지원합니다.
+- **실시간 검색 하이라이트(Live Search Trace)**: 상단 검색창에 입력하면 일치하는 노드가 그래프 위에서 즉시 강조되며 결과를 순회할 수 있습니다.
+- **정밀 청크 & 토큰 절약 시뮬레이터**: 전체 노트 로딩 대비 `##`/`###` 섹션 청크 주입의 토큰 절감률, 코사인 유사도, 라인 범위를 비교합니다.
+- **프로젝트 Active State 카드 & 안전 아카이브 이동(Demote)**: 작업로그 건수·용량 임계치 게이지와 `## Active State` 요약을 확인하고 오래된 항목을 안전하게 `_prev.md`로 이동합니다.
+- **볼트 위생 감사(Vault Health Auditor)**: 고아 노트, 깨진 위키링크, 비대화 파일, 순서 경고를 읽기 전용으로 점검합니다.
+- **원클릭 MCP 설정 생성기**: Claude Desktop, Cursor, Windsurf, Claude Code, Antigravity용 설정 JSON을 복사하고 선택형 임베딩 서버 지연 시간을 테스트합니다.
+- **100% 외부 의존성 0개 & 오프라인 우선**: 순수 Python 표준 라이브러리 HTTP 서버와 바닐라 HTML/CSS/JS로 구성되어 CDN 호출이 없으며, 로컬 CSRF/Origin 보호와 서브패스 마운트(`/` 및 `/memory/` 등)를 지원합니다.
 
 ---
 

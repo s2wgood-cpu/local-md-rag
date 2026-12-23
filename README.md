@@ -47,6 +47,9 @@ md-rag-log --vault ./starter-vault -m sample-api \
   -t "Add connection pool cap" --agent "claude-code" \
   --state-add '- **DB Pool**: max 20 connections with 5s timeout' \
   -b $'- **Change**: Set SQLAlchemy pool_size=20 and pool_timeout=5\n- **Gotcha**: Burst traffic leaked idle connections under old defaults\n- **Verify**: Staging soak test held steady at 14 active connections'
+
+# 6. Launch the local AI Memory Observatory & interactive graph UI
+md-rag-ui --vault ./starter-vault --open
 ```
 
 ### Option B: Zero-Install (No `pip` Required)
@@ -56,7 +59,38 @@ PYTHONPATH=src python3 -m local_md_rag.search "oom memory" --vault ./starter-vau
 PYTHONPATH=src python3 -m local_md_rag.auditor --vault ./starter-vault
 PYTHONPATH=src python3 -m local_md_rag.log_append --vault ./starter-vault --help
 PYTHONPATH=src python3 -m local_md_rag.mcp_server --vault ./starter-vault
+PYTHONPATH=src python3 -m local_md_rag.web_ui --vault ./starter-vault --open
 ```
+
+---
+
+## CLI Commands
+
+| Command | Purpose |
+| :--- | :--- |
+| `md-rag-search` | Offline SQLite FTS5 & optional hybrid vector search (`--chunks`, `--stats`, `--embed-sync`) |
+| `md-rag-log` | Lock-safe Newest-First worklog appender with `## Active State` and 2-Tier Auto-Rotate |
+| `md-rag-audit` | Read-only vault health auditor (orphans, broken links, oversized logs, ordering) |
+| `md-rag-mcp` | Zero-dependency stdio JSON-RPC 2.0 MCP server for AI coding agents |
+| `md-rag-ui` | Local AI Memory Observatory & interactive knowledge graph web UI |
+
+---
+
+## `md-rag-ui` — Local AI Memory Observatory
+
+Launch a visual, zero-dependency, offline-first observatory over your local vault with a single command:
+
+```bash
+md-rag-ui --vault /path/to/vault --open
+```
+
+- **Obsidian-Style Interactive 60fps Canvas Force Graph**: Explore wikilinks alongside **Semantic Bridges** (dashed links connecting unlinked yet semantically similar notes), ego-network focus, physics tuning, and tier/category coloring.
+- **Live Search Trace Lighting**: Type in the global search bar to light up matching notes directly on the graph and step through hits in real time.
+- **Precision Chunk & Token Savings Simulator**: Compare exact `##`/`###` chunk injection against full-note loading, inspect cosine scores, line ranges, and estimated token savings.
+- **Project Active State Cards & Safe Demote**: Monitor rolling worklog entry/size thresholds, review `## Active State` snapshots, and safely demote outdated entries to `_prev.md` archives.
+- **Vault Health Auditor**: Read-only structural checks for orphan notes, broken wikilinks, oversized logs, and worklog ordering warnings.
+- **1-Click MCP Config Generator**: Copy ready-to-use JSON snippets for Claude Desktop, Cursor, Windsurf, Claude Code, and Antigravity, and probe optional embedding endpoint latency.
+- **100% Zero External Dependencies & Offline-First**: Pure Python stdlib HTTP server and vanilla HTML/CSS/JS assets with no CDN calls, strict local CSRF/origin guards, and subpath-safe mounting (`/` or `/memory/`).
 
 ---
 
