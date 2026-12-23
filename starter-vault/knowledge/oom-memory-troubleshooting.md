@@ -1,14 +1,16 @@
 ---
 title: "OOM Memory Troubleshooting"
+type: knowledge
+status: active
+updated: 2026-12-23
 aliases: [oom killer, out of memory, 메모리 부족, 램 부족]
 tags: [linux, docker, memory, oom, troubleshooting]
 summary: "How to diagnose Linux and Docker OOM kills, inspect cgroup limits, and prevent runaway worker RAM usage."
-updated: 2026-12-19
 ---
 
 # OOM Memory Troubleshooting
 
-Related: [[work-logs/00_INDEX|Work Log Index]] · [[work-logs/projects/sample-api|Sample API]]
+Related: [[work-logs/00_INDEX|Work Log Index]] · [[moc/00_MOC_Runbooks|Runbooks MOC]] · [[knowledge/docker-networking-guide|Docker Networking Guide]] · [[work-logs/projects/sample-api|Sample API]]
 
 ## Quick Diagnosis
 

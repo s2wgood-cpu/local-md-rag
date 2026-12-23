@@ -6,6 +6,17 @@
 
 [English](README.md) · [한국어](README.ko.md) · [아키텍처](docs/ARCHITECTURE.md) · [에이전트 규칙 템플릿](docs/AGENT_RULES_TEMPLATE.md)
 
+![local-md-rag AI 메모리 관제실 — 3D 4단 계층 지식 그래프](docs/assets/observatory-3d-dark.png)
+
+> **외부 의존성 0개 AI 메모리 관제실 (`md-rag-ui`)**: 마크다운 장기 메모리를 **4단 계층 3D 홀로그램**(`Core/MOC` → `Projects` → `Knowledge` → `Archive`)으로 입체 시각화하고, 우클릭 Z축 다이브·`1-hop / 2-hop / All` 드릴다운·시맨틱 브리지·실시간 토큰 절약 시뮬레이션까지 외부 npm/CDN 없이 오프라인으로 바로 실행할 수 있습니다.
+
+<details>
+<summary>미리보기: 정밀 청크 검색 및 토큰 절약 시뮬레이터</summary>
+
+![정밀 청크 검색 및 토큰 절약](docs/assets/observatory-chunks.png)
+
+</details>
+
 ---
 
 ## 핵심 특징

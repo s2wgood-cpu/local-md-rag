@@ -6,6 +6,17 @@ Works 100% offline with SQLite FTS5 out of the box — optionally upgrades to hy
 
 [English](README.md) · [한국어](README.ko.md) · [Architecture](docs/ARCHITECTURE.md) · [Agent Rules Templates](docs/AGENT_RULES_TEMPLATE.md)
 
+![local-md-rag AI Memory Observatory — 3D Stratified Knowledge Graph](docs/assets/observatory-3d-dark.png)
+
+> **Zero-dependency AI Memory Observatory (`md-rag-ui`)**: Explore your Markdown memory in a 4-layer 3D hologram (`Core/MOC` → `Projects` → `Knowledge` → `Archive`) with right-drag Z-axis fly-through dive, `1-hop / 2-hop / All` drill-down, semantic bridges, and live chunk token-savings simulation — zero npm/CDN packages required.
+
+<details>
+<summary>Preview: Precision Chunk Retrieval & Token Savings Simulator</summary>
+
+![Precision Chunk Retrieval & Token Savings](docs/assets/observatory-chunks.png)
+
+</details>
+
 ---
 
 ## Why `local-md-rag`?

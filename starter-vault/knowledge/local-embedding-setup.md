@@ -1,14 +1,16 @@
 ---
 title: "Local Embedding Setup"
+type: knowledge
+status: active
+updated: 2026-12-23
 aliases: [embeddings, ollama, llama.cpp, vector search, 임베딩 설정]
 tags: [embeddings, ollama, rag, config, vector]
 summary: "Optional guide for enabling hybrid vector search with Ollama, llama.cpp, LM Studio, or OpenAI."
-updated: 2026-12-20
 ---
 
 # Local Embedding Setup
 
-Related: [[work-logs/00_INDEX|Work Log Index]]
+Related: [[work-logs/00_INDEX|Work Log Index]] · [[moc/00_MOC_AI_Agents|AI Agents MOC]] · [[knowledge/sqlite-fts5-tuning|SQLite FTS5 Tuning]] · [[work-logs/projects/search-engine|Search Engine]]
 
 `local-md-rag` runs 100% offline with SQLite FTS5 by default. You can optionally layer hybrid float16 vector search on top using any OpenAI-compatible `/v1/embeddings` endpoint.
 

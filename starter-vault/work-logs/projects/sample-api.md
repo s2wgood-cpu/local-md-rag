@@ -1,23 +1,31 @@
 ---
 title: "Sample API Work Log"
 type: work-log
+status: active
+updated: 2026-12-23
 tags: [api, backend, docker, memory]
-updated: 2026-12-20
 ---
 
 # Sample API
 
-> Index: [[work-logs/00_INDEX|Work Log Index]] · Archive: [[work-logs/archive/sample-api_prev|Previous Entries]]
+> Index: [[work-logs/00_INDEX|Work Log Index]] · Runbooks: [[moc/00_MOC_Runbooks|Runbooks MOC]] · Archive: [[work-logs/archive/sample-api_prev|Previous Entries]]
 
 ## Active State
 
 - **Runtime**: `python:3.12-slim` container with `--memory=2g` limit and 2 Gunicorn workers
 - **Cache**: Redis 7 LRU eviction (`maxmemory 256mb`) with 300s default TTL
+- **Networking**: Attached to isolated `app-net` bridge (see [[knowledge/docker-networking-guide]])
 - **Health**: `/healthz` returns `200 OK` (p95 latency `42ms`)
 
 ---
 
 <!-- LOG_TOP -->
+
+### 2026-12-23 10:10 - Isolate API and Redis on dedicated bridge network
+- **[Agent]**: demo-agent / **[Host]**: dev-box
+- **Change**: Replaced default Docker bridge with a user-defined `app-net` bridge so Redis resolves strictly by service name.
+- **Gotcha**: Removing published host ports on Redis avoids accidental local conflicts with other compose stacks (see [[knowledge/docker-networking-guide]]).
+- **Verify**: Readiness probe passed three consecutive checks and `/v1/items` returned `200 OK`.
 
 ### 2026-12-20 14:30 - Add container memory limit and tune worker count
 - **[Agent]**: demo-agent / **[Host]**: dev-box
