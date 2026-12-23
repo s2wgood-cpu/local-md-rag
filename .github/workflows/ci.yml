@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
   workflow_call:
+    inputs:
+      include_macos:
+        description: "Run macOS test job"
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   test:
@@ -48,6 +54,7 @@ jobs:
         run: md-rag-audit --vault ./starter-vault
 
   test-macos:
+    if: ${{ inputs.include_macos != false }}
     name: Test (macos-latest / Python 3.11 + 3.13)
     runs-on: macos-latest
     timeout-minutes: 25

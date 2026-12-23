@@ -5,11 +5,19 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      skip_macos_gate:
+        description: "Skip macOS CI gate when GitHub macOS free runners are queued out (main CI already passed)"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   ci:
     name: CI gate
     uses: ./.github/workflows/ci.yml
+    with:
+      include_macos: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_macos_gate) }}
 
   build:
     name: Test and Build Distributions
