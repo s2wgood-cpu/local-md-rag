@@ -309,6 +309,95 @@ class TestSemanticEngine(unittest.TestCase):
             self.assertTrue(res["semantic_status"].startswith("fallback:"))
             self.assertGreaterEqual(res["count"], 1)
 
+    def test_low_coverage_keyword_stuffed_triggers_rescue(self) -> None:
+        # Keyword-stuffed doc repeats only 2 common tokens ("server", "ram") 40 times
+        stuffed_body = ("server ram price list catalog entry. " * 40).strip()
+        (self.vault / "rules").mkdir(parents=True, exist_ok=True)
+        (self.vault / "rules" / "server-price.md").write_text(
+            "---\n"
+            "title: Server RAM Price List\n"
+            "aliases: [server, ram, server ram]\n"
+            "tags: [server, ram]\n"
+            "summary: server ram hardware pricing\n"
+            "updated: 2026-12-22\n"
+            "---\n\n"
+            "# Server RAM Price List\n\n"
+            f"## Catalog\n\n{stuffed_body}\n",
+            encoding="utf-8",
+        )
+        # True semantic target aligns with infra+docs axes while using paraphrased words
+        (self.vault / "knowledge" / "tab-cleanup.md").write_text(
+            "---\n"
+            "title: Workstation Tab Cleanup Runbook\n"
+            "updated: 2026-12-22\n"
+            "---\n\n"
+            "# Workstation Tab Cleanup Runbook\n\n"
+            "## Idle Process Cleanup Guideline\n\n"
+            "Linux hardware deployment documentation guide checklist and readme "
+            "for closing idle tabs after automated jobs.\n",
+            encoding="utf-8",
+        )
+        for i in range(420):
+            (self.vault / "knowledge" / f"filler-topic-{i:02d}.md").write_text(
+                f"# Filler Topic {i}\n\nUnrelated gardening, cooking, and travel diary entry {i}.\n",
+                encoding="utf-8",
+            )
+
+        env = {"MD_RAG_EMBED_URL": self.base_url, "MD_RAG_EMBED_PROMPT_STYLE": "plain"}
+        with mock.patch.dict(os.environ, env):
+            semantic.sync_embeddings(
+                self.vault,
+                self.db,
+                batch_size=2,
+                rel_paths=["rules/server-price.md", "knowledge/tab-cleanup.md"],
+            )
+
+            trap_query = "server ram browser shutdown rules policy onboarding"
+
+            # Confirm the trap actually triggers high-BM25 (>=28) false positive in pure FTS5
+            fts_only = search.search_vault(
+                trap_query,
+                vault_dir=self.vault,
+                db_path=self.db,
+                semantic=False,
+                log_query=False,
+            )
+            self.assertEqual(fts_only["results"][0]["rel_path"], "rules/server-price.md")
+            self.assertGreaterEqual(fts_only["results"][0]["score"], 28.0)
+            for item in fts_only["results"]:
+                self.assertFalse(any(k.startswith("_") for k in item))
+
+            # AUTO mode must trigger low-coverage rescue and rank true policy doc #1
+            self.state.reset()
+            rescued = search.search_vault(
+                trap_query,
+                vault_dir=self.vault,
+                db_path=self.db,
+                semantic=None,
+                log_query=False,
+            )
+            self.assertGreater(len(self.state.requests), 0)
+            self.assertTrue(
+                rescued["semantic_status"].startswith("rescue_low_cov:"),
+                f"unexpected semantic_status: {rescued['semantic_status']}",
+            )
+            self.assertEqual(rescued["results"][0]["rel_path"], "knowledge/tab-cleanup.md")
+            for item in rescued["results"]:
+                self.assertFalse(any(k.startswith("_") for k in item))
+
+            # Strong short high-coverage exact query must still make 0 HTTP calls
+            self.state.reset()
+            exact = search.search_vault(
+                "Server RAM Price List",
+                vault_dir=self.vault,
+                db_path=self.db,
+                semantic=None,
+                log_query=False,
+            )
+            self.assertEqual(len(self.state.requests), 0)
+            self.assertEqual(exact["semantic_status"], "skipped_fts_strong")
+            self.assertEqual(exact["results"][0]["rel_path"], "rules/server-price.md")
+
 
 if __name__ == "__main__":
     unittest.main()

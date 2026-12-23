@@ -1113,17 +1113,17 @@ def sync_embeddings(
 
 def _tier_multiplier(tier: str, archive_intent: bool) -> float:
     if tier == "active_core":
-        return 1.18
+        return 0.85 if archive_intent else 1.18
     if tier == "active_knowledge":
-        return 1.12
+        return 0.95 if archive_intent else 1.12
     if tier == "moc":
-        return 1.08
+        return 0.80 if archive_intent else 1.08
     if tier == "active_project":
         return 1.05
     if tier == "archive":
-        return 1.05 if archive_intent else 0.82
+        return 1.45 if archive_intent else 0.82
     if tier == "raw_archive":
-        return 0.95 if archive_intent else 0.72
+        return 1.05 if archive_intent else 0.72
     if tier == "catalog":
         return 0.90
     return 1.0

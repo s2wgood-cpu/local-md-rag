@@ -1001,6 +1001,11 @@ def extract_snippet(raw_text: str, terms: Sequence[str], q_low: str, max_len: in
     return excerpt
 
 
+def _strip_internal_fields(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Remove internal underscore-prefixed scoring fields before returning public results."""
+    return [{k: v for k, v in item.items() if not k.startswith("_")} for item in items]
+
+
 def _score_and_rank_rows(
     conn: sqlite3.Connection,
     plan: Dict[str, Any],
@@ -1108,13 +1113,16 @@ def _score_and_rank_rows(
         eff_weight = float(row["tier_weight"])
         if is_archival_query:
             if tier == "archive":
-                eff_weight = 1.1
+                eff_weight = 4.2
             elif tier == "raw_archive":
-                eff_weight = 0.45
+                eff_weight = 1.2
+            elif tier in ("active_core", "moc"):
+                eff_weight *= 0.65
 
         cov_ratio = matched_groups / total_groups
+        primary_ratio = primary_hits / total_groups
         coverage_factor = (0.20 + 0.80 * cov_ratio) ** 2
-        primary_bonus = 1.0 + 0.15 * (primary_hits / total_groups)
+        primary_bonus = 1.0 + 0.15 * primary_ratio
         header_bonus = 1.0 + 0.25 * (header_hits / total_groups)
         recency_factor = _parse_recent_bonus(str(row["updated"] or ""), float(row["mtime"] or 0.0))
 
@@ -1148,6 +1156,8 @@ def _score_and_rank_rows(
                 "mtime": float(row["mtime"] or 0.0),
                 "summary": str(row["summary"] or ""),
                 "_had_phrase_in_meta": exact_phrase_bonus > 1.0,
+                "_cov_ratio": round(cov_ratio, 4),
+                "_primary_ratio": round(primary_ratio, 4),
             }
         )
 
@@ -1185,6 +1195,8 @@ def _score_and_rank_rows(
             "title": item["title"],
             "updated": item["updated"],
             "snippet": item["snippet"],
+            "_cov_ratio": round(float(item["_cov_ratio"]), 4),
+            "_primary_ratio": round(float(item["_primary_ratio"]), 4),
         }
         for item in top_pool[:limit]
     ]
@@ -1637,7 +1649,12 @@ def search_vault(
                 results = fb_chunks
                 mode = "chunks_fts_fallback"
         else:
-            is_weak_or_zero = (len(fts_results) == 0) or (float(fts_results[0]["score"]) < 28.0)
+            total_groups = len(plan["groups"])
+            top1_score = float(fts_results[0]["score"]) if fts_results else 0.0
+            top1_cov = float(fts_results[0].get("_cov_ratio", 1.0)) if fts_results else 0.0
+            top1_primary_cov = float(fts_results[0].get("_primary_ratio", 1.0)) if fts_results else 0.0
+            is_low_coverage = (total_groups >= 3) and (top1_primary_cov < 0.65 or top1_cov < 0.65)
+            is_weak_or_zero = (len(fts_results) == 0) or (top1_score < 28.0) or is_low_coverage
             should_trigger = (
                 can_query_embed
                 and ((semantic is True) or bool(resolved_cat) or (semantic is None and is_weak_or_zero))
@@ -1722,7 +1739,12 @@ def search_vault(
                             if resolved_cat:
                                 cat_bonus = float(s_item.get("cat_scores", {}).get(resolved_cat, 0.0)) * 12.0
                             sem_pts = _sem_points(s_item, sem_rank_by_path.get(rp, 10))
-                            blended = float(f_item["score"]) + sem_pts + cat_bonus
+                            fts_score = float(f_item["score"])
+                            if total_groups >= 3:
+                                f_pcov = float(f_item.get("_primary_ratio", 1.0))
+                                if f_pcov < 0.65:
+                                    fts_score *= (0.50 + 0.50 * f_pcov)
+                            blended = fts_score + sem_pts + cat_bonus
                             merged.append(
                                 {
                                     "rel_path": rp,
@@ -1762,16 +1784,28 @@ def search_vault(
                             if category_only and resolved_cat:
                                 continue
                             entry = dict(f_item)
+                            if total_groups >= 3:
+                                f_pcov = float(f_item.get("_primary_ratio", 1.0))
+                                f_cov = float(f_item.get("_cov_ratio", 1.0))
+                                if f_pcov < 0.65 or f_cov < 0.65:
+                                    damp = 0.25 + 0.75 * (min(f_pcov, f_cov) ** 1.5)
+                                    entry["score"] = round(float(f_item["score"]) * damp, 4)
                             entry["match_mode"] = "fts"
                             merged.append(entry)
 
                     merged.sort(key=lambda x: (-float(x["score"]), x["rel_path"]))
                     results = merged[:safe_limit]
-                    semantic_status = (
-                        f"rescue:{url_or_err}" if (semantic is None and is_weak_or_zero) else f"ok:{url_or_err}"
-                    )
+                    if semantic is None and is_weak_or_zero:
+                        if is_low_coverage and len(fts_results) > 0 and top1_score >= 28.0:
+                            semantic_status = f"rescue_low_cov:{url_or_err}"
+                        else:
+                            semantic_status = f"rescue:{url_or_err}"
+                    else:
+                        semantic_status = f"ok:{url_or_err}"
     finally:
         conn.close()
+
+    results = _strip_internal_fields(results)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     if not config.is_query_log_disabled(log_query):
