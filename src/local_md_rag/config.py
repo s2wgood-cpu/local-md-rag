@@ -395,7 +395,7 @@ def _is_blocked_embed_ip(
 
 
 def is_disallowed_embed_url(url: str, *, resolve_dns: bool = True) -> bool:
-    """True for empty/invalid URLs, metadata/link-local/unspecified/multicast hosts, and DNS-rebinding targets."""
+    """True for empty/invalid URLs, metadata/link-local/unspecified/multicast hosts, and DNS-resolved blocked targets."""
     ep = normalize_embed_endpoint(url)
     if not ep:
         return True

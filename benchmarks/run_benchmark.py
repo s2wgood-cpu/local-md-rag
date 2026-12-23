@@ -1151,22 +1151,22 @@ def format_markdown_report(report: Dict[str, Any]) -> str:
                 f"(+1 excluded `{part_d['corpus']['canary_path']}`). Queries: **{part_d['positive_queries']}** positive "
                 f"+ **{part_d['negative_queries']}** negative (including 1 secret canary).",
                 "",
-                "| System | Group | Recall@1 | Recall@3 | Recall@5 | MRR | Neg. Suppression | Mean ms | p95 ms | Secret Leaks |",
-                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| System | Group | Recall@1 | Recall@3 | Recall@5 | MRR | Neg. Suppression | Mean ms | p95 ms | Secret Leaks | Canary FP |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for sys_name, data in part_d["systems"].items():
             if data.get("skipped"):
-                lines.append(f"| `{sys_name}` | skipped ({data.get('error')}) | - | - | - | - | - | - | - | - |")
+                lines.append(f"| `{sys_name}` | skipped ({data.get('error')}) | - | - | - | - | - | - | - | - | - |")
                 continue
             ov = data["overall"]
             lines.append(
-                f"| `{sys_name}` | **overall** | {ov['recall_at_1']:.1f}% | {ov['recall_at_3']:.1f}% | {ov['recall_at_5']:.1f}% | {ov['mrr']:.4f} | {ov['negative_suppression_pct']:.1f}% | {ov['all_mean_latency_ms']:.2f} | {ov['all_p95_latency_ms']:.2f} | {ov['secret_leak_count']} |"
+                f"| `{sys_name}` | **overall** | {ov['recall_at_1']:.1f}% | {ov['recall_at_3']:.1f}% | {ov['recall_at_5']:.1f}% | {ov['mrr']:.4f} | {ov['negative_suppression_pct']:.1f}% | {ov['all_mean_latency_ms']:.2f} | {ov['all_p95_latency_ms']:.2f} | {ov['secret_leak_count']} | {ov.get('canary_false_positive_count', 0)} |"
             )
             for grp in d_groups:
                 g = data["by_group"][grp]
                 lines.append(
-                    f"| `{sys_name}` | `{grp}` | {g['recall_at_1']:.1f}% | {g['recall_at_3']:.1f}% | {g['recall_at_5']:.1f}% | {g['mrr']:.4f} | - | {g['mean_latency_ms']:.2f} | {g['p95_latency_ms']:.2f} | - |"
+                    f"| `{sys_name}` | `{grp}` | {g['recall_at_1']:.1f}% | {g['recall_at_3']:.1f}% | {g['recall_at_5']:.1f}% | {g['mrr']:.4f} | - | {g['mean_latency_ms']:.2f} | {g['p95_latency_ms']:.2f} | - | - |"
                 )
         d_cs = part_d.get("chunk_savings")
         if d_cs:

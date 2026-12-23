@@ -5,6 +5,19 @@ All notable changes to `local-md-rag` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-23
+
+### Added
+- **Minimum Cosine Cutoff (`min_cosine`)**: Added `DEFAULT_MIN_COSINE = 0.42` and `get_min_cosine()` (`override > MD_RAG_MIN_COSINE > DEFAULT_MIN_COSINE`) with `math.isfinite()` guard and `[0.0, 1.0]` clamping in `semantic.py`. Threaded `min_cosine` through `search_vault()` into both chunks and docs semantic searches.
+- **UI JS Unit Tests**: Added zero-dependency `node:test` suites (`tests/js/graph-math.test.mjs`, `tests/js/app-api.test.mjs`) with Node ESM global guards in `app-api.js`, wired into `.github/workflows/ci.yml`.
+- **Benchmark Harness Clarity**: Separated `secret_leak_count` (actual `private-vault/` leaks) from `canary_false_positive_count` (opaque canary OOB hits) across JSON and Markdown Part A/D tables, and added `local_md_rag_hybrid_auto` (`semantic=None`) alongside `local_md_rag_hybrid_f16` (`semantic=True`).
+
+### Changed
+- **Adaptive FTS5-Dominant Hybrid Blending**: Aligned `_sem_points()` in `search.py` with `is_weak_or_zero` so weak/low-coverage/zero-hit FTS5 queries receive strong semantic rescue while strong FTS5 matches are no longer demoted by vector noise.
+
+### Security
+- **DNS-Resolution SSRF Filtering**: Extended `config.is_disallowed_embed_url()` to block AWS IPv6 IMDS (`fd00:ec2::254`), IPv4-mapped metadata (`::ffff:169.254.169.254`), and non-`localhost` hostnames resolving via `socket.getaddrinfo()` to metadata/link-local/loopback targets (keeping LAN/Tailscale hostnames allowed and failing open on offline DNS errors). Clarified in `SECURITY.md` that resolved IPs are not pinned for the subsequent HTTP connection.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
