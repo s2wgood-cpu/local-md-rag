@@ -175,10 +175,14 @@
           <canvas id="graph-canvas" aria-label="Interactive knowledge graph canvas"></canvas>
 
           <div class="graph-overlay graph-top-left">
-            <div class="floating-pill" id="ego-pill" hidden>
+            <div class="floating-pill ego-pill" id="ego-pill" hidden>
               <span class="ego-label" id="ego-label">Focused neighborhood</span>
-              <button type="button" class="pill-btn" id="btn-ego-expand" title="Toggle 1-hop or 2-hop">2-hop</button>
-              <button type="button" class="pill-btn pill-btn-primary" id="btn-ego-exit">Back to full graph</button>
+              <div class="segmented segmented-compact" role="group" aria-label="Neighborhood depth">
+                <button type="button" class="seg-btn" data-depth="1">1-hop</button>
+                <button type="button" class="seg-btn" data-depth="2">2-hop</button>
+                <button type="button" class="seg-btn is-active" data-depth="all">All</button>
+              </div>
+              <button type="button" class="pill-btn" id="btn-ego-exit">Clear</button>
             </div>
 
             <div class="floating-pill search-trace-bar" id="search-trace-bar" hidden>
@@ -193,13 +197,18 @@
 
           <div class="graph-overlay graph-top-right">
             <div class="floating-bar">
+              <div class="segmented" role="group" aria-label="Graph projection">
+                <button type="button" class="seg-btn" data-projection="2d">2D</button>
+                <button type="button" class="seg-btn is-active" data-projection="3d">3D</button>
+              </div>
+              <span class="bar-divider" aria-hidden="true"></span>
               <div class="segmented" role="group" aria-label="Color nodes by">
                 <button type="button" class="seg-btn is-active" data-color-by="tier">Tier</button>
                 <button type="button" class="seg-btn" data-color-by="category">Category</button>
               </div>
               <span class="bar-divider" aria-hidden="true"></span>
               <label class="chip-toggle">
-                <input type="checkbox" id="opt-archives" checked>
+                <input type="checkbox" id="opt-archives">
                 <span>Archives</span>
               </label>
               <label class="chip-toggle">
@@ -242,6 +251,20 @@
                 </div>
                 <input type="range" id="range-bridge-sim" min="0.72" max="0.92" step="0.01" value="0.78">
               </div>
+              <div class="popover-row">
+                <div class="popover-label">
+                  <span>Layer depth</span>
+                  <span class="mono" id="val-layer-depth">155</span>
+                </div>
+                <input type="range" id="range-layer-depth" min="0" max="280" step="10" value="155">
+              </div>
+              <div class="popover-row popover-row-inline">
+                <label class="chip-toggle">
+                  <input type="checkbox" id="opt-auto-orbit">
+                  <span>Auto-orbit (3D)</span>
+                </label>
+                <button type="button" class="pill-btn" id="btn-reset-angle">Reset 3D angle</button>
+              </div>
               <div class="popover-footer">
                 <span class="popover-hint" id="graph-meta-stats">0 nodes · 0 links</span>
               </div>
@@ -253,6 +276,7 @@
           </div>
 
           <div class="graph-overlay graph-bottom-right">
+            <span class="nav-hint" id="graph-nav-hint">Drag: orbit · Shift+drag: pan</span>
             <div class="floating-bar">
               <button type="button" class="pill-btn" id="btn-physics-toggle">Pause physics</button>
               <button type="button" class="pill-btn" id="btn-graph-reheat" title="Re-heat layout">Re-heat</button>
@@ -510,8 +534,9 @@
       <div class="shortcuts-list">
         <div class="shortcut-row"><span>Focus global search</span><kbd>⌘K / /</kbd></div>
         <div class="shortcut-row"><span>Switch views</span><kbd>1 – 5</kbd></div>
+        <div class="shortcut-row"><span>Toggle 2D / 3D projection</span><kbd>3</kbd></div>
         <div class="shortcut-row"><span>Pause / resume graph physics</span><kbd>Space</kbd></div>
-        <div class="shortcut-row"><span>Fit graph to viewport</span><kbd>F</kbd></div>
+        <div class="shortcut-row"><span>Reset 3D angle / Fit view</span><kbd>F</kbd></div>
         <div class="shortcut-row"><span>Toggle dark / light theme</span><kbd>T</kbd></div>
         <div class="shortcut-row"><span>Open this guide</span><kbd>?</kbd></div>
         <div class="shortcut-row"><span>Close drawer or clear focus</span><kbd>Esc</kbd></div>

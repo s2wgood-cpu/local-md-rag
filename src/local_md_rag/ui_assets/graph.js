@@ -27,6 +27,19 @@
     "#4F46E5"
   ];
 
+  var DEFAULT_YAW = 0.48;
+  var DEFAULT_PITCH = 0.36;
+  var DEFAULT_FOCAL = 1450;
+  var DEFAULT_LAYER_DEPTH = 155;
+  var PITCH_LIMIT = 1.25;
+
+  var STRATA = [
+    { index: 0, key: "core", label: "Core / MOC", mult: -1.35 },
+    { index: 1, key: "project", label: "Projects", mult: -0.35 },
+    { index: 2, key: "knowledge", label: "Knowledge", mult: 0.55 },
+    { index: 3, key: "archive", label: "Archive", mult: 1.45 }
+  ];
+
   function hashString(str) {
     var h = 2166136261;
     var s = String(str || "");
@@ -35,6 +48,17 @@
       h = Math.imul(h, 16777619);
     }
     return h >>> 0;
+  }
+
+  function clamp(v, min, max) {
+    return v < min ? min : v > max ? max : v;
+  }
+
+  function nowMs() {
+    if (global.performance && typeof global.performance.now === "function") {
+      return global.performance.now();
+    }
+    return Date.now();
   }
 
   function hexToRgba(hex, alpha) {
@@ -55,48 +79,56 @@
       return {
         isLight: true,
         canvas: "#F5F6F8",
-        gridDot: "rgba(85, 101, 122, 0.22)",
-        vignette: "rgba(29, 99, 216, 0.035)",
+        gridDot: "rgba(85, 101, 122, 0.19)",
+        vignette: "rgba(29, 99, 216, 0.04)",
         ink: "#16202A",
         inkMuted: "#55657A",
-        labelBg: "rgba(255, 255, 255, 0.90)",
-        labelBgPriority: "rgba(255, 255, 255, 0.95)",
-        labelBorder: "rgba(60, 85, 120, 0.22)",
-        edgeBase: "rgba(60, 85, 120, 0.22)",
-        edgeActive: "rgba(29, 99, 216, 0.78)",
+        inkFaint: "rgba(85, 101, 122, 0.72)",
+        labelBg: "rgba(255, 255, 255, 0.92)",
+        labelBgPriority: "rgba(255, 255, 255, 0.96)",
+        labelBorder: "rgba(60, 85, 120, 0.24)",
+        edgeBase: "rgba(60, 85, 120, 0.15)",
+        edgeActive: "rgba(29, 99, 216, 0.82)",
         bridge: "#0F8C80",
-        bridgeBase: "rgba(15, 140, 128, 0.34)",
-        bridgeActive: "rgba(15, 140, 128, 0.92)",
+        bridgeBase: "rgba(15, 140, 128, 0.26)",
+        bridgeActive: "rgba(15, 140, 128, 0.90)",
+        ringStroke: "rgba(60, 85, 120, 0.14)",
+        ringLabel: "rgba(60, 85, 120, 0.68)",
         cobalt: "#1D63D8",
         teal: "#0F8C80",
         violet: "#6D4CC9",
         amber: "#B7791F",
         coral: "#C93B3B",
         nodeStroke: "#FFFFFF",
+        nodeHaloBorder: "rgba(22, 32, 42, 0.18)",
         catPalette: CATEGORY_PALETTE_LIGHT
       };
     }
     return {
       isLight: false,
       canvas: "#0D1117",
-      gridDot: "rgba(139, 155, 180, 0.16)",
-      vignette: "rgba(76, 154, 255, 0.045)",
+      gridDot: "rgba(139, 155, 180, 0.14)",
+      vignette: "rgba(76, 154, 255, 0.05)",
       ink: "#E6EDF5",
       inkMuted: "#9BAAC2",
+      inkFaint: "rgba(155, 170, 194, 0.62)",
       labelBg: "rgba(13, 17, 23, 0.84)",
       labelBgPriority: "rgba(13, 17, 23, 0.92)",
-      labelBorder: "rgba(148, 178, 224, 0.26)",
-      edgeBase: "rgba(148, 178, 224, 0.22)",
-      edgeActive: "rgba(148, 178, 224, 0.78)",
+      labelBorder: "rgba(148, 178, 224, 0.28)",
+      edgeBase: "rgba(148, 178, 224, 0.13)",
+      edgeActive: "rgba(120, 182, 255, 0.82)",
       bridge: "#2EC4B6",
-      bridgeBase: "rgba(46, 196, 182, 0.34)",
-      bridgeActive: "rgba(46, 196, 182, 0.92)",
+      bridgeBase: "rgba(46, 196, 182, 0.26)",
+      bridgeActive: "rgba(46, 196, 182, 0.90)",
+      ringStroke: "rgba(148, 178, 224, 0.13)",
+      ringLabel: "rgba(148, 178, 224, 0.56)",
       cobalt: "#4C9AFF",
       teal: "#2EC4B6",
       violet: "#A78BFA",
       amber: "#E5A93B",
       coral: "#E86A6A",
       nodeStroke: "#0D1117",
+      nodeHaloBorder: "rgba(230, 237, 245, 0.18)",
       catPalette: CATEGORY_PALETTE_DARK
     };
   }
@@ -116,14 +148,20 @@
     ctx.closePath();
   }
 
-  /* ---- Barnes-Hut Quadtree ---- */
-  function QuadNode(cx, cy, half) {
+  function truncateLabel(text, maxChars) {
+    var s = String(text || "");
+    if (s.length > maxChars) return s.slice(0, maxChars - 1) + "…";
+    return s;
+  }
+
+  /* ---- Barnes-Hut Quadtree on horizontal (x, z) plane ---- */
+  function QuadNode(cx, cz, half) {
     this.cx = cx;
-    this.cy = cy;
+    this.cz = cz;
     this.half = half;
     this.mass = 0;
     this.mx = 0;
-    this.my = 0;
+    this.mz = 0;
     this.body = null;
     this.nw = null;
     this.ne = null;
@@ -133,25 +171,25 @@
 
   QuadNode.prototype.subdivide = function () {
     var q = this.half * 0.5;
-    this.nw = new QuadNode(this.cx - q, this.cy - q, q);
-    this.ne = new QuadNode(this.cx + q, this.cy - q, q);
-    this.sw = new QuadNode(this.cx - q, this.cy + q, q);
-    this.se = new QuadNode(this.cx + q, this.cy + q, q);
+    this.nw = new QuadNode(this.cx - q, this.cz - q, q);
+    this.ne = new QuadNode(this.cx + q, this.cz - q, q);
+    this.sw = new QuadNode(this.cx - q, this.cz + q, q);
+    this.se = new QuadNode(this.cx + q, this.cz + q, q);
   };
 
-  QuadNode.prototype.childFor = function (x, y) {
-    if (y < this.cy) return x < this.cx ? this.nw : this.ne;
+  QuadNode.prototype.childFor = function (x, z) {
+    if (z < this.cz) return x < this.cx ? this.nw : this.ne;
     return x < this.cx ? this.sw : this.se;
   };
 
   function qtInsert(root, body, depth) {
     var totalMass = root.mass + body.mass;
     root.mx = (root.mx * root.mass + body.x * body.mass) / totalMass;
-    root.my = (root.my * root.mass + body.y * body.mass) / totalMass;
+    root.mz = (root.mz * root.mass + body.z * body.mass) / totalMass;
     root.mass = totalMass;
 
     if (root.nw !== null) {
-      qtInsert(root.childFor(body.x, body.y), body, depth + 1);
+      qtInsert(root.childFor(body.x, body.z), body, depth + 1);
       return;
     }
 
@@ -160,15 +198,13 @@
       return;
     }
 
-    if (depth >= 16) {
-      return;
-    }
+    if (depth >= 16) return;
 
     var existing = root.body;
     root.body = null;
     root.subdivide();
-    qtInsert(root.childFor(existing.x, existing.y), existing, depth + 1);
-    qtInsert(root.childFor(body.x, body.y), body, depth + 1);
+    qtInsert(root.childFor(existing.x, existing.z), existing, depth + 1);
+    qtInsert(root.childFor(body.x, body.z), body, depth + 1);
   }
 
   function qtApplyRepulsion(node, body, strength, theta, alpha) {
@@ -176,17 +212,15 @@
     if (node.body === body && node.nw === null) return;
 
     var dx = node.mx - body.x;
-    var dy = node.my - body.y;
-    var distSq = dx * dx + dy * dy + 16;
+    var dz = node.mz - body.z;
+    var distSq = dx * dx + dz * dz + 16;
     var dist = Math.sqrt(distSq);
 
     if (node.nw === null || (node.half * 2) / dist < theta) {
       var force = (strength * node.mass * alpha) / distSq;
       if (force > 28) force = 28;
-      var nx = dx / dist;
-      var ny = dy / dist;
-      body.vx -= nx * force;
-      body.vy -= ny * force;
+      body.vx -= (dx / dist) * force;
+      body.vz -= (dz / dist) * force;
       return;
     }
 
@@ -194,10 +228,6 @@
     qtApplyRepulsion(node.ne, body, strength, theta, alpha);
     qtApplyRepulsion(node.sw, body, strength, theta, alpha);
     qtApplyRepulsion(node.se, body, strength, theta, alpha);
-  }
-
-  function clamp(v, min, max) {
-    return v < min ? min : v > max ? max : v;
   }
 
   function distToQuadCurveSq(px, py, x0, y0, cx, cy, x1, y1) {
@@ -216,7 +246,7 @@
     return minSq;
   }
 
-  /* ---- Main Graph Class ---- */
+  /* ---- Main 2D / 3D Stratified Depth Constellation Class ---- */
   function ObservatoryGraph(canvas, callbacks) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
@@ -225,15 +255,31 @@
     this.reducedMotion = Boolean(
       global.matchMedia && global.matchMedia("(prefers-reduced-motion: reduce)").matches
     );
-    this.theme = document.documentElement.getAttribute("data-theme") || "dark";
+    var docTheme = (typeof document !== "undefined" && document.documentElement)
+      ? document.documentElement.getAttribute("data-theme")
+      : "dark";
+    this.theme = docTheme === "light" ? "light" : "dark";
     this.colors = getThemeColors(this.theme);
 
     this.width = 800;
     this.height = 600;
     this.dpr = Math.min(global.devicePixelRatio || 1, 2);
 
-    this.cam = { x: 0, y: 0, scale: 1 };
+    this.cam = {
+      yaw: DEFAULT_YAW,
+      pitch: DEFAULT_PITCH,
+      focal: DEFAULT_FOCAL,
+      scale: 1,
+      panX: 0,
+      panY: 0
+    };
+    this.centroid = { x: 0, y: 0, z: 0 };
+    this.ringRadius = 240;
+
+    this.projBlend = 1; // 0 = 2D flat, 1 = 3D stratified perspective
+    this.projAnim = null;
     this.camAnim = null;
+    this.orbitVel = { yaw: 0, pitch: 0 };
 
     this.nodes = [];
     this.nodeById = new Map();
@@ -241,10 +287,15 @@
     this.visibleNodes = [];
     this.visibleEdges = [];
     this.adjMap = new Map();
+    this._projList = [];
+    this._projById = new Map();
 
     this.options = {
+      projection: "3d",
+      layerDepth: DEFAULT_LAYER_DEPTH,
+      autoOrbit: false,
       colorBy: "tier",
-      showArchives: true,
+      showArchives: false,
       showBridges: true,
       showOrphans: true,
       showLabels: true,
@@ -266,12 +317,22 @@
     this.activeFilter = null; // { mode, key }
     this.searchMatches = new Map(); // id -> { rank, score, mode }
     this.egoCenterId = null;
-    this.egoHops = 1;
+    this.egoHops = null; // 1, 2, or null (all)
     this.egoSet = null;
+
+    this.lastRenderStats = {
+      projection: "3d",
+      nodesDrawn: 0,
+      edgesDrawn: 0,
+      ringsDrawn: 0,
+      labelsDrawn: 0,
+      labelBoxes: []
+    };
 
     this.pointer = {
       down: false,
       dragged: false,
+      mode: "orbit", // "node" | "orbit" | "pan"
       id: null,
       startX: 0,
       startY: 0,
@@ -289,48 +350,66 @@
     this._onPointerUp = this._handlePointerUp.bind(this);
     this._onPointerLeave = this._handlePointerLeave.bind(this);
     this._onWheel = this._handleWheel.bind(this);
+    this._onContextMenu = function (evt) { evt.preventDefault(); };
     this._tick = this._loop.bind(this);
 
-    this.canvas.addEventListener("pointerdown", this._onPointerDown);
-    global.addEventListener("pointermove", this._onPointerMove);
-    global.addEventListener("pointerup", this._onPointerUp);
-    this.canvas.addEventListener("pointerleave", this._onPointerLeave);
-    this.canvas.addEventListener("wheel", this._onWheel, { passive: false });
-    global.addEventListener("resize", this._onResize);
+    if (this.canvas && typeof this.canvas.addEventListener === "function") {
+      this.canvas.addEventListener("pointerdown", this._onPointerDown);
+      this.canvas.addEventListener("pointerleave", this._onPointerLeave);
+      this.canvas.addEventListener("wheel", this._onWheel, { passive: false });
+      this.canvas.addEventListener("contextmenu", this._onContextMenu);
+    }
+    if (typeof global.addEventListener === "function") {
+      global.addEventListener("pointermove", this._onPointerMove);
+      global.addEventListener("pointerup", this._onPointerUp);
+      global.addEventListener("resize", this._onResize);
+    }
 
-    if (typeof ResizeObserver === "function" && this.canvas.parentElement) {
-      this._ro = new ResizeObserver(this._onResize);
+    if (typeof global.ResizeObserver === "function" && this.canvas && this.canvas.parentElement) {
+      this._ro = new global.ResizeObserver(this._onResize);
       this._ro.observe(this.canvas.parentElement);
     }
 
     this.resize();
     this._emitPauseState();
+    this._emitProjectionState();
   }
 
   ObservatoryGraph.prototype.destroy = function () {
     this.destroyed = true;
-    if (this.rafId) cancelAnimationFrame(this.rafId);
-    this.canvas.removeEventListener("pointerdown", this._onPointerDown);
-    global.removeEventListener("pointermove", this._onPointerMove);
-    global.removeEventListener("pointerup", this._onPointerUp);
-    this.canvas.removeEventListener("pointerleave", this._onPointerLeave);
-    this.canvas.removeEventListener("wheel", this._onWheel);
-    global.removeEventListener("resize", this._onResize);
+    if (this.rafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.rafId);
+    }
+    if (this.canvas && typeof this.canvas.removeEventListener === "function") {
+      this.canvas.removeEventListener("pointerdown", this._onPointerDown);
+      this.canvas.removeEventListener("pointerleave", this._onPointerLeave);
+      this.canvas.removeEventListener("wheel", this._onWheel);
+      this.canvas.removeEventListener("contextmenu", this._onContextMenu);
+    }
+    if (typeof global.removeEventListener === "function") {
+      global.removeEventListener("pointermove", this._onPointerMove);
+      global.removeEventListener("pointerup", this._onPointerUp);
+      global.removeEventListener("resize", this._onResize);
+    }
     if (this._ro) this._ro.disconnect();
   };
 
   ObservatoryGraph.prototype.resize = function () {
-    var parent = this.canvas.parentElement;
-    var w = parent ? parent.clientWidth : global.innerWidth;
-    var h = parent ? parent.clientHeight : global.innerHeight;
+    var parent = this.canvas && this.canvas.parentElement;
+    var w = parent ? parent.clientWidth : (this.canvas && this.canvas.width) || global.innerWidth || 800;
+    var h = parent ? parent.clientHeight : (this.canvas && this.canvas.height) || global.innerHeight || 600;
     if (w <= 0 || h <= 0) return;
     this.width = w;
     this.height = h;
     this.dpr = Math.min(global.devicePixelRatio || 1, 2);
-    this.canvas.width = Math.round(w * this.dpr);
-    this.canvas.height = Math.round(h * this.dpr);
-    this.canvas.style.width = w + "px";
-    this.canvas.style.height = h + "px";
+    if (this.canvas) {
+      this.canvas.width = Math.round(w * this.dpr);
+      this.canvas.height = Math.round(h * this.dpr);
+      if (this.canvas.style) {
+        this.canvas.style.width = w + "px";
+        this.canvas.style.height = h + "px";
+      }
+    }
     this.render();
   };
 
@@ -341,14 +420,71 @@
     this.render();
   };
 
+  /* ---- Stratification & Tier Helpers ---- */
+  ObservatoryGraph.prototype._tierFloor = function (node) {
+    var tier = String(node.tier || "").toLowerCase();
+    if (node.is_archive || tier === "archive" || tier === "raw_archive" || tier === "archived") {
+      return 3;
+    }
+    if (
+      tier === "active_core" ||
+      tier === "moc" ||
+      tier === "core" ||
+      tier === "index" ||
+      tier === "focus"
+    ) {
+      return 0;
+    }
+    if (
+      tier === "active_project" ||
+      tier === "project" ||
+      tier === "worklog"
+    ) {
+      return 1;
+    }
+    return 2;
+  };
+
+  ObservatoryGraph.prototype._applyNodeLayers = function () {
+    var depth = this.options.layerDepth;
+    var jitterScale = clamp(depth / 40, 0, 1);
+    for (var i = 0; i < this.nodes.length; i++) {
+      var n = this.nodes[i];
+      var floorIdx = this._tierFloor(n);
+      n.floorIndex = floorIdx;
+      n.baseY = STRATA[floorIdx].mult * depth;
+      n.yLayer = n.baseY + n.yJitter * jitterScale;
+    }
+  };
+
   ObservatoryGraph.prototype._tierGroup = function (node) {
     if (node.is_orphan) return "orphan";
     if (node.is_archive) return "archive";
     var tier = String(node.tier || "").toLowerCase();
-    if (tier === "core" || tier === "moc" || tier === "index" || tier === "focus") return "core";
-    if (tier === "project" || tier === "worklog" || tier === "active_project") return "project";
-    if (tier === "active" || tier === "knowledge" || tier === "research" || tier === "guide") return "knowledge";
-    if (tier === "archive" || tier === "archived") return "archive";
+    if (
+      tier === "active_core" ||
+      tier === "moc" ||
+      tier === "core" ||
+      tier === "index" ||
+      tier === "focus"
+    ) {
+      return "core";
+    }
+    if (tier === "active_project" || tier === "project" || tier === "worklog") {
+      return "project";
+    }
+    if (tier === "archive" || tier === "raw_archive" || tier === "archived") {
+      return "archive";
+    }
+    if (
+      tier === "active_knowledge" ||
+      tier === "active" ||
+      tier === "knowledge" ||
+      tier === "research" ||
+      tier === "guide"
+    ) {
+      return "knowledge";
+    }
     if (node.has_active_state) return "project";
     if ((node.degree || 0) >= 8) return "core";
     return "knowledge";
@@ -366,7 +502,7 @@
 
   ObservatoryGraph.prototype._tierLabel = function (group) {
     if (group === "core") return "Core / MOC";
-    if (group === "project") return "Active project";
+    if (group === "project") return "Projects";
     if (group === "knowledge") return "Knowledge";
     if (group === "archive") return "Archive";
     if (group === "orphan") return "Orphan";
@@ -393,10 +529,175 @@
     return this._tierGroup(node);
   };
 
+  /* ---- 3D Projection Math ---- */
+  ObservatoryGraph.prototype.projectPoint = function (px, py, pz, camOverride) {
+    var cam = camOverride || this.cam;
+    var cosY = Math.cos(cam.yaw);
+    var sinY = Math.sin(cam.yaw);
+    var cosP = Math.cos(cam.pitch);
+    var sinP = Math.sin(cam.pitch);
+    var x1 = px * cosY - pz * sinY;
+    var z1 = px * sinY + pz * cosY;
+    var y2 = py * cosP - z1 * sinP;
+    var z2 = py * sinP + z1 * cosP;
+    var focal = cam.focal;
+    var persp = focal / Math.max(220, focal + z2);
+    var sx = this.width * 0.5 + cam.panX + x1 * persp * cam.scale;
+    var sy = this.height * 0.5 + cam.panY + y2 * persp * cam.scale;
+    return { x1: x1, z1: z1, y2: y2, z2: z2, persp: persp, sx: sx, sy: sy };
+  };
+
+  ObservatoryGraph.prototype._recomputeCentroid = function (list) {
+    var nodes = list || this.visibleNodes;
+    if (!nodes || nodes.length === 0) {
+      this.centroid.x = 0;
+      this.centroid.y = 0;
+      this.centroid.z = 0;
+      this.ringRadius = 220;
+      return;
+    }
+    var minX = Infinity, maxX = -Infinity;
+    var minY = Infinity, maxY = -Infinity;
+    var minZ = Infinity, maxZ = -Infinity;
+    var sumX = 0, sumZ = 0;
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      sumX += n.x;
+      sumZ += n.z;
+      if (n.x < minX) minX = n.x;
+      if (n.x > maxX) maxX = n.x;
+      if (n.yLayer < minY) minY = n.yLayer;
+      if (n.yLayer > maxY) maxY = n.yLayer;
+      if (n.z < minZ) minZ = n.z;
+      if (n.z > maxZ) maxZ = n.z;
+    }
+    this.centroid.x = sumX / nodes.length;
+    this.centroid.y = (minY + maxY) * 0.5;
+    this.centroid.z = sumZ / nodes.length;
+
+    // Robust ring radius (94th percentile so a single far orphan does not blow out rings)
+    var dists = [];
+    for (var j = 0; j < nodes.length; j++) {
+      var dx = nodes[j].x - this.centroid.x;
+      var dz = nodes[j].z - this.centroid.z;
+      dists.push(Math.hypot(dx, dz));
+    }
+    dists.sort(function (a, b) { return a - b; });
+    var pIdx = Math.min(dists.length - 1, Math.floor(dists.length * 0.94));
+    this.ringRadius = Math.max(150, dists[pIdx] * 1.08);
+  };
+
+  ObservatoryGraph.prototype._computeProjections = function () {
+    var nodes = this.visibleNodes;
+    var nLen = nodes.length;
+    var b = this.projBlend;
+    var cx = this.centroid.x;
+    var cy = this.centroid.y;
+    var cz = this.centroid.z;
+    var hw = this.width * 0.5;
+    var hh = this.height * 0.5;
+    var panX = this.cam.panX;
+    var panY = this.cam.panY;
+    var scale = this.cam.scale;
+    var focal = this.cam.focal;
+    var cosY = Math.cos(this.cam.yaw);
+    var sinY = Math.sin(this.cam.yaw);
+    var cosP = Math.cos(this.cam.pitch);
+    var sinP = Math.sin(this.cam.pitch);
+
+    var minZ = Infinity;
+    var maxZ = -Infinity;
+    var projList = new Array(nLen);
+    var projById = new Map();
+
+    for (var i = 0; i < nLen; i++) {
+      var node = nodes[i];
+      var px = node.x - cx;
+      var py = node.yLayer - cy;
+      var pz = node.z - cz;
+
+      var sx2 = hw + panX + px * scale;
+      var sy2 = hh + panY + pz * scale;
+
+      var sx = sx2;
+      var sy = sy2;
+      var persp = 1;
+      var z2 = 0;
+      var x1 = px;
+      var y2 = pz;
+
+      if (b > 0.0001) {
+        var rx1 = px * cosY - pz * sinY;
+        var rz1 = px * sinY + pz * cosY;
+        var ry2 = py * cosP - rz1 * sinP;
+        var rz2 = py * sinP + rz1 * cosP;
+        var persp3 = focal / Math.max(220, focal + rz2);
+        var sx3 = hw + panX + rx1 * persp3 * scale;
+        var sy3 = hh + panY + ry2 * persp3 * scale;
+
+        if (b >= 0.9999) {
+          sx = sx3;
+          sy = sy3;
+          persp = persp3;
+          z2 = rz2;
+          x1 = rx1;
+          y2 = ry2;
+        } else {
+          sx = sx2 + (sx3 - sx2) * b;
+          sy = sy2 + (sy3 - sy2) * b;
+          persp = 1 + (persp3 - 1) * b;
+          z2 = rz2 * b;
+          x1 = px + (rx1 - px) * b;
+          y2 = pz + (ry2 - pz) * b;
+        }
+      }
+
+      if (z2 < minZ) minZ = z2;
+      if (z2 > maxZ) maxZ = z2;
+
+      var rec = {
+        node: node,
+        x1: x1,
+        y2: y2,
+        z2: z2,
+        persp: persp,
+        sx: sx,
+        sy: sy,
+        fog: 1,
+        rScreen: 3
+      };
+      projList[i] = rec;
+      projById.set(node.id, rec);
+    }
+
+    var span = Math.max(maxZ - minZ, this.ringRadius * 1.4, 200);
+    var scaleFactor = clamp(scale, 0.42, 1.35);
+    for (var j = 0; j < nLen; j++) {
+      var p = projList[j];
+      if (b > 0.0001) {
+        var normZ = clamp((p.z2 - minZ) / span, 0, 1);
+        var fog3d = 1 - normZ * 0.66; // 1.0 closest front -> 0.34 farthest back
+        p.fog = 1 + (fog3d - 1) * b;
+      } else {
+        p.fog = 1;
+      }
+      p.rScreen = Math.max(2.1, p.node.radius * scaleFactor * p.persp);
+    }
+
+    // Painter's algorithm: farthest back (largest z2) first -> closest front (smallest z2) last
+    projList.sort(function (a, bRec) {
+      return bRec.z2 - a.z2;
+    });
+
+    this._projList = projList;
+    this._projById = projById;
+  };
+
+  /* ---- Data Loading ---- */
   ObservatoryGraph.prototype.loadData = function (data) {
     var prevPos = new Map();
     for (var i = 0; i < this.nodes.length; i++) {
-      prevPos.set(this.nodes[i].id, { x: this.nodes[i].x, y: this.nodes[i].y });
+      prevPos.set(this.nodes[i].id, { x: this.nodes[i].x, z: this.nodes[i].z });
     }
 
     var rawNodes = (data && Array.isArray(data.nodes)) ? data.nodes : [];
@@ -408,17 +709,17 @@
     this.nodes = [];
     this.nodeById = new Map();
 
-    // First pass: construct nodes and group by domain sector for organic constellation islands
     var sectorBuckets = new Map();
     for (var j = 0; j < n; j++) {
       var r = rawNodes[j];
       var deg = Number(r.degree || 0);
       var chunks = Number(r.chunks || 0);
-      var radius = 3.2 + Math.min(9.5, Math.log1p(deg) * 2.1 + Math.sqrt(Math.max(chunks, 0)) * 0.45);
+      var radius = 3.2 + Math.min(9.0, Math.log1p(deg) * 2.0 + Math.sqrt(Math.max(chunks, 0)) * 0.42);
+      var jitterNorm = ((hashString(r.id) % 2001) / 1000) - 1; // [-1, +1]
       var node = {
         id: r.id,
         title: r.title || r.id,
-        tier: r.tier || "active",
+        tier: r.tier || "active_knowledge",
         category: r.category || "uncategorized",
         chunks: chunks,
         bytes: Number(r.bytes || 0),
@@ -431,12 +732,16 @@
         has_active_state: Boolean(r.has_active_state),
         radius: radius,
         mass: 1 + Math.log1p(deg) * 0.35,
+        floorIndex: 2,
+        baseY: 0,
+        yJitter: jitterNorm * 14,
+        yLayer: 0,
         x: 0,
-        y: 0,
+        z: 0,
         vx: 0,
-        vy: 0,
+        vz: 0,
         fx: null,
-        fy: null
+        fz: null
       };
       this.nodes.push(node);
       this.nodeById.set(node.id, node);
@@ -446,7 +751,8 @@
       sectorBuckets.get(gKey).push(node);
     }
 
-    // Assign angular sectors proportional to group size so islands breathe evenly
+    this._applyNodeLayers();
+
     var sectorKeys = Array.from(sectorBuckets.keys()).sort();
     var cursorAngle = -Math.PI * 0.5;
     for (var sIdx = 0; sIdx < sectorKeys.length; sIdx++) {
@@ -458,14 +764,13 @@
       var halfUsable = sectorSpan * 0.42;
       cursorAngle += sectorSpan;
 
-      // Sort hubs earlier inside each sector for balanced spiral spacing
       bucket.sort(function (a, b) { return (b.degree || 0) - (a.degree || 0); });
       for (var bi = 0; bi < bLen; bi++) {
         var bn = bucket[bi];
         var old = prevPos.get(bn.id);
         if (old) {
           bn.x = old.x;
-          bn.y = old.y;
+          bn.z = old.z;
           continue;
         }
         var tFrac = (bi + 0.5) / Math.max(bLen, 1);
@@ -476,13 +781,13 @@
         if (this.options.colorBy === "tier" && tierGrp === "core") {
           radScale = 0.16 + 0.42 * Math.sqrt(tFrac);
         } else if (this.options.colorBy === "tier" && tierGrp === "orphan") {
-          radScale = 0.78 + 0.28 * Math.sqrt(tFrac);
+          radScale = 0.78 + 0.26 * Math.sqrt(tFrac);
         } else {
-          radScale = 0.28 + 0.72 * Math.sqrt(tFrac);
+          radScale = 0.28 + 0.70 * Math.sqrt(tFrac);
         }
         var radDist = initRadius * radScale;
         bn.x = Math.cos(angle) * radDist;
-        bn.y = Math.sin(angle) * radDist;
+        bn.z = Math.sin(angle) * radDist;
       }
     }
 
@@ -503,11 +808,11 @@
 
     if (this.egoCenterId && !this.nodeById.has(this.egoCenterId)) {
       this.egoCenterId = null;
+      this.egoHops = null;
       this.egoSet = null;
     }
 
     this._rebuildVisible();
-    this._emitLegend();
 
     if (this.reducedMotion) {
       this.alpha = 1.0;
@@ -517,6 +822,7 @@
       this.alpha = 0;
       this.paused = true;
       this._emitPauseState();
+      this._recomputeCentroid(this.visibleNodes);
       this.fitView(false);
     } else {
       if (prevPos.size === 0) {
@@ -524,22 +830,67 @@
         for (var wIdx = 0; wIdx < 110; wIdx++) {
           this._physicsStep();
         }
-        this.alpha = Math.max(this.alpha, 0.22);
+        this.alpha = Math.max(this.alpha, 0.20);
       } else {
-        this.alpha = 0.55;
+        this.alpha = 0.50;
       }
+      this._recomputeCentroid(this.visibleNodes);
       if (!this.paused) this._ensureLoop();
       this.fitView(false);
     }
     this.render();
   };
 
+  ObservatoryGraph.prototype._isNodeEligible = function (node) {
+    if (!this.options.showArchives && node.is_archive && node.id !== this.egoCenterId) {
+      return false;
+    }
+    if (!this.options.showOrphans && node.is_orphan && node.id !== this.egoCenterId) {
+      return false;
+    }
+    return true;
+  };
+
+  ObservatoryGraph.prototype._computeEgoSet = function () {
+    var visited = new Set();
+    var frontier = new Set();
+    visited.add(this.egoCenterId);
+    frontier.add(this.egoCenterId);
+
+    var hops = this.egoHops === 2 ? 2 : 1;
+    var showBridges = this.options.showBridges;
+    var minSim = this.options.bridgeMinSim;
+
+    for (var hop = 0; hop < hops; hop++) {
+      var next = new Set();
+      for (var i = 0; i < this.edges.length; i++) {
+        var e = this.edges[i];
+        if (e.type === "semantic" && (!showBridges || e.weight < minSim)) {
+          continue;
+        }
+        if (!this._isNodeEligible(e.source) || !this._isNodeEligible(e.target)) {
+          continue;
+        }
+        var sIn = frontier.has(e.source.id);
+        var tIn = frontier.has(e.target.id);
+        if (sIn && !visited.has(e.target.id)) {
+          visited.add(e.target.id);
+          next.add(e.target.id);
+        } else if (tIn && !visited.has(e.source.id)) {
+          visited.add(e.source.id);
+          next.add(e.source.id);
+        }
+      }
+      frontier = next;
+      if (frontier.size === 0) break;
+    }
+    this.egoSet = visited;
+  };
+
   ObservatoryGraph.prototype._rebuildVisible = function () {
     var allowed = new Set();
-    var showArch = this.options.showArchives;
-    var showOrph = this.options.showOrphans;
 
-    if (this.egoCenterId && this.nodeById.has(this.egoCenterId)) {
+    if (this.egoCenterId && (this.egoHops === 1 || this.egoHops === 2) && this.nodeById.has(this.egoCenterId)) {
       this._computeEgoSet();
     } else {
       this.egoSet = null;
@@ -548,8 +899,7 @@
     this.visibleNodes = [];
     for (var i = 0; i < this.nodes.length; i++) {
       var n = this.nodes[i];
-      if (!showArch && n.is_archive && n.id !== this.egoCenterId) continue;
-      if (!showOrph && n.is_orphan && n.id !== this.egoCenterId) continue;
+      if (!this._isNodeEligible(n)) continue;
       if (this.egoSet && !this.egoSet.has(n.id)) continue;
       allowed.add(n.id);
       this.visibleNodes.push(n);
@@ -566,13 +916,14 @@
     for (var j = 0; j < this.edges.length; j++) {
       var e = this.edges[j];
       if (!allowed.has(e.source.id) || !allowed.has(e.target.id)) continue;
-      if (e.type === "semantic") {
-        if (!showBridges || e.weight < minSim) continue;
-      }
+      if (e.type === "semantic" && (!showBridges || e.weight < minSim)) continue;
       this.visibleEdges.push(e);
       this.adjMap.get(e.source.id).add(e.target.id);
       this.adjMap.get(e.target.id).add(e.source.id);
     }
+
+    this._recomputeCentroid(this.visibleNodes);
+    this._emitLegend();
 
     if (this.cb.onStatsChange) {
       var wikiCount = 0;
@@ -589,39 +940,12 @@
     }
   };
 
-  ObservatoryGraph.prototype._computeEgoSet = function () {
-    var visited = new Set();
-    var frontier = [this.egoCenterId];
-    visited.add(this.egoCenterId);
-
-    for (var hop = 0; hop < this.egoHops; hop++) {
-      var next = [];
-      for (var i = 0; i < this.edges.length; i++) {
-        var e = this.edges[i];
-        if (e.type === "semantic" && (!this.options.showBridges || e.weight < this.options.bridgeMinSim)) {
-          continue;
-        }
-        var sIn = frontier.indexOf(e.source.id) !== -1;
-        var tIn = frontier.indexOf(e.target.id) !== -1;
-        if (sIn && !visited.has(e.target.id)) {
-          visited.add(e.target.id);
-          next.push(e.target.id);
-        } else if (tIn && !visited.has(e.source.id)) {
-          visited.add(e.source.id);
-          next.push(e.source.id);
-        }
-      }
-      frontier = next;
-    }
-    this.egoSet = visited;
-  };
-
   ObservatoryGraph.prototype._emitLegend = function () {
     if (!this.cb.onLegendChange) return;
     var counts = new Map();
     var colorMap = new Map();
-    for (var i = 0; i < this.nodes.length; i++) {
-      var n = this.nodes[i];
+    for (var i = 0; i < this.visibleNodes.length; i++) {
+      var n = this.visibleNodes[i];
       var key = this.getNodeGroupKey(n);
       counts.set(key, (counts.get(key) || 0) + 1);
       if (!colorMap.has(key)) colorMap.set(key, this.getNodeColor(n));
@@ -670,28 +994,163 @@
     if (this.cb.onPauseChange) this.cb.onPauseChange(this.paused);
   };
 
+  ObservatoryGraph.prototype._emitProjectionState = function () {
+    if (this.cb.onProjectionChange) this.cb.onProjectionChange(this.options.projection);
+  };
+
+  ObservatoryGraph.prototype._emitAutoOrbitState = function () {
+    if (this.cb.onAutoOrbitChange) this.cb.onAutoOrbitChange(this.options.autoOrbit);
+  };
+
   ObservatoryGraph.prototype._emitZoom = function () {
     if (this.cb.onZoomChange) this.cb.onZoomChange(this.cam.scale);
   };
 
+  /* ---- Public Controls API ---- */
+  ObservatoryGraph.prototype.setProjection = function (mode) {
+    var next = String(mode || "").toLowerCase() === "2d" ? "2d" : "3d";
+    var targetBlend = next === "3d" ? 1 : 0;
+    this.options.projection = next;
+    this.orbitVel.yaw = 0;
+    this.orbitVel.pitch = 0;
+
+    if (this.reducedMotion) {
+      this.projBlend = targetBlend;
+      this.projAnim = null;
+      this._emitProjectionState();
+      this.fitView(false);
+      this.render();
+      return;
+    }
+
+    this.projAnim = {
+      startBlend: this.projBlend,
+      targetBlend: targetBlend,
+      start: nowMs(),
+      duration: 320
+    };
+    this._emitProjectionState();
+    this._ensureLoop();
+  };
+
+  ObservatoryGraph.prototype.setLayerDepth = function (px) {
+    var next = clamp(Number(px), 0, 300);
+    if (isNaN(next)) return;
+    this.options.layerDepth = next;
+    this._applyNodeLayers();
+    this._recomputeCentroid(this.visibleNodes);
+    this.render();
+  };
+
+  ObservatoryGraph.prototype.setAutoOrbit = function (enabled) {
+    var next = Boolean(enabled) && !this.reducedMotion;
+    var changed = this.options.autoOrbit !== next;
+    this.options.autoOrbit = next;
+    if (changed || Boolean(enabled) !== next) {
+      this._emitAutoOrbitState();
+    }
+    if (next && this.options.projection === "3d") {
+      this._ensureLoop();
+    }
+  };
+
+  ObservatoryGraph.prototype.resetCamera = function () {
+    this.orbitVel.yaw = 0;
+    this.orbitVel.pitch = 0;
+    this._recomputeCentroid(this.visibleNodes);
+    var targetYaw = this.options.projection === "3d" ? DEFAULT_YAW : this.cam.yaw;
+    var targetPitch = this.options.projection === "3d" ? DEFAULT_PITCH : this.cam.pitch;
+    var targetScale = this._computeFitScale(this.visibleNodes, {
+      yaw: targetYaw,
+      pitch: targetPitch,
+      focal: this.cam.focal,
+      panX: 0,
+      panY: 0,
+      scale: 1
+    }, this.options.projection === "3d" ? 1 : 0);
+
+    this._animateCamera({
+      yaw: targetYaw,
+      pitch: targetPitch,
+      panX: 0,
+      panY: 0,
+      scale: targetScale
+    });
+  };
+
+  ObservatoryGraph.prototype.setDepthFilter = function (centerId, depth) {
+    if (depth === null || depth === undefined || depth === "all") {
+      var hadFilter = Boolean(this.egoCenterId || this.egoSet);
+      this.egoCenterId = null;
+      this.egoHops = null;
+      this.egoSet = null;
+      if (hadFilter) {
+        this._rebuildVisible();
+        this.fitView(true);
+      }
+      if (this.cb.onEgoChange) {
+        this.cb.onEgoChange({ active: false, node: null, hops: null, depth: null });
+      }
+      this.render();
+      return;
+    }
+
+    var targetId = centerId || this.selectedId || this.egoCenterId;
+    if (!targetId || !this.nodeById.has(targetId)) return;
+    var hopCount = Number(depth) === 2 ? 2 : 1;
+    this.egoCenterId = targetId;
+    this.egoHops = hopCount;
+    this.selectedId = targetId;
+    this._rebuildVisible();
+    this.fitView(true);
+    if (this.cb.onEgoChange) {
+      this.cb.onEgoChange({
+        active: true,
+        node: this.nodeById.get(targetId),
+        hops: hopCount,
+        depth: hopCount
+      });
+    }
+    this.render();
+  };
+
+  ObservatoryGraph.prototype.enterEgo = function (nodeId, hops) {
+    this.setDepthFilter(nodeId, hops === 2 ? 2 : 1);
+  };
+
+  ObservatoryGraph.prototype.exitEgo = function () {
+    this.setDepthFilter(null, null);
+  };
+
   ObservatoryGraph.prototype.setOptions = function (patch) {
     var needRebuild = false;
-    var needLegend = false;
     var needReheat = false;
+    var prevArch = this.options.showArchives;
 
+    if (patch.projection !== undefined) {
+      this.setProjection(patch.projection);
+    }
+    if (patch.layerDepth !== undefined) {
+      this.setLayerDepth(patch.layerDepth);
+    }
+    if (patch.autoOrbit !== undefined) {
+      this.setAutoOrbit(patch.autoOrbit);
+    }
     if (patch.colorBy !== undefined && patch.colorBy !== this.options.colorBy) {
       this.options.colorBy = patch.colorBy;
       this.activeFilter = null;
-      needLegend = true;
+      this._emitLegend();
     }
     if (patch.showArchives !== undefined) {
       this.options.showArchives = Boolean(patch.showArchives);
       needRebuild = true;
+      if (this.options.showArchives && !prevArch) {
+        needReheat = true;
+      }
     }
     if (patch.showBridges !== undefined) {
       this.options.showBridges = Boolean(patch.showBridges);
       needRebuild = true;
-      needLegend = true;
     }
     if (patch.showOrphans !== undefined) {
       this.options.showOrphans = Boolean(patch.showOrphans);
@@ -714,9 +1173,13 @@
       needRebuild = true;
     }
 
-    if (needRebuild) this._rebuildVisible();
-    if (needLegend) this._emitLegend();
-    if (needReheat && !this.paused) {
+    if (needRebuild) {
+      this._rebuildVisible();
+      if (patch.showArchives !== undefined && patch.showArchives !== prevArch) {
+        this.fitView(true);
+      }
+    }
+    if (needReheat && !this.paused && !this.reducedMotion) {
       this.alpha = Math.max(this.alpha, 0.45);
       this._ensureLoop();
     }
@@ -746,31 +1209,6 @@
     this.render();
   };
 
-  ObservatoryGraph.prototype.enterEgo = function (nodeId, hops) {
-    if (!this.nodeById.has(nodeId)) return;
-    this.egoCenterId = nodeId;
-    this.egoHops = hops === 2 ? 2 : 1;
-    this._rebuildVisible();
-    this.fitView(true);
-    if (this.cb.onEgoChange) {
-      var n = this.nodeById.get(nodeId);
-      this.cb.onEgoChange({ active: true, node: n, hops: this.egoHops });
-    }
-    this.render();
-  };
-
-  ObservatoryGraph.prototype.exitEgo = function () {
-    if (!this.egoCenterId) return;
-    this.egoCenterId = null;
-    this.egoSet = null;
-    this._rebuildVisible();
-    this.fitView(true);
-    if (this.cb.onEgoChange) {
-      this.cb.onEgoChange({ active: false, node: null, hops: this.egoHops });
-    }
-    this.render();
-  };
-
   ObservatoryGraph.prototype.setPaused = function (paused) {
     this.paused = Boolean(paused);
     this._emitPauseState();
@@ -796,63 +1234,160 @@
   ObservatoryGraph.prototype.zoomBy = function (factor, sx, sy) {
     var cx = sx !== undefined ? sx : this.width * 0.5;
     var cy = sy !== undefined ? sy : this.height * 0.5;
-    var wx = (cx - this.width * 0.5) / this.cam.scale + this.cam.x;
-    var wy = (cy - this.height * 0.5) / this.cam.scale + this.cam.y;
-    var newScale = clamp(this.cam.scale * factor, 0.14, 4.5);
+    var oldScale = this.cam.scale;
+    var newScale = clamp(oldScale * factor, 0.14, 4.5);
+    var ratio = newScale / oldScale;
+    var dx = cx - this.width * 0.5 - this.cam.panX;
+    var dy = cy - this.height * 0.5 - this.cam.panY;
+    this.cam.panX -= dx * (ratio - 1);
+    this.cam.panY -= dy * (ratio - 1);
     this.cam.scale = newScale;
-    this.cam.x = wx - (cx - this.width * 0.5) / newScale;
-    this.cam.y = wy - (cy - this.height * 0.5) / newScale;
     this.camAnim = null;
     this._emitZoom();
     this.render();
   };
 
-  ObservatoryGraph.prototype._animateCamera = function (tx, ty, ts) {
+  ObservatoryGraph.prototype._animateCamera = function (target) {
+    var nextYaw = target.yaw !== undefined ? target.yaw : this.cam.yaw;
+    var nextPitch = target.pitch !== undefined ? clamp(target.pitch, -PITCH_LIMIT, PITCH_LIMIT) : this.cam.pitch;
+    var nextPanX = target.panX !== undefined ? target.panX : this.cam.panX;
+    var nextPanY = target.panY !== undefined ? target.panY : this.cam.panY;
+    var nextScale = target.scale !== undefined ? clamp(target.scale, 0.14, 4.5) : this.cam.scale;
+
     if (this.reducedMotion) {
-      this.cam.x = tx;
-      this.cam.y = ty;
-      this.cam.scale = ts;
+      this.cam.yaw = nextYaw;
+      this.cam.pitch = nextPitch;
+      this.cam.panX = nextPanX;
+      this.cam.panY = nextPanY;
+      this.cam.scale = nextScale;
       this.camAnim = null;
       this._emitZoom();
       this.render();
       return;
     }
+
     this.camAnim = {
-      sx: this.cam.x,
-      sy: this.cam.y,
-      ss: this.cam.scale,
-      tx: tx,
-      ty: ty,
-      ts: ts,
-      start: performance.now(),
+      syaw: this.cam.yaw,
+      spitch: this.cam.pitch,
+      spanX: this.cam.panX,
+      spanY: this.cam.panY,
+      sscale: this.cam.scale,
+      tyaw: nextYaw,
+      tpitch: nextPitch,
+      tpanX: nextPanX,
+      tpanY: nextPanY,
+      tscale: nextScale,
+      start: nowMs(),
       duration: 340
     };
     this._ensureLoop();
   };
 
-  ObservatoryGraph.prototype.fitNodes = function (list, animate) {
-    if (!list || list.length === 0) return;
+  ObservatoryGraph.prototype._computeFitScale = function (list, camState, blend) {
+    if (!list || list.length === 0) return 1;
+    var b = blend !== undefined ? blend : this.projBlend;
+    var cx = this.centroid.x;
+    var cy = this.centroid.y;
+    var cz = this.centroid.z;
+    var cosY = Math.cos(camState.yaw);
+    var sinY = Math.sin(camState.yaw);
+    var cosP = Math.cos(camState.pitch);
+    var sinP = Math.sin(camState.pitch);
+    var focal = camState.focal;
+
     var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (var i = 0; i < list.length; i++) {
       var n = list[i];
-      if (n.x - n.radius < minX) minX = n.x - n.radius;
-      if (n.x + n.radius > maxX) maxX = n.x + n.radius;
-      if (n.y - n.radius < minY) minY = n.y - n.radius;
-      if (n.y + n.radius > maxY) maxY = n.y + n.radius;
+      var px = n.x - cx;
+      var py = n.yLayer - cy;
+      var pz = n.z - cz;
+      var ux = px;
+      var uy = pz;
+      if (b > 0.001) {
+        var rx1 = px * cosY - pz * sinY;
+        var rz1 = px * sinY + pz * cosY;
+        var ry2 = py * cosP - rz1 * sinP;
+        var rz2 = py * sinP + rz1 * cosP;
+        var p3 = focal / Math.max(220, focal + rz2);
+        var ux3 = rx1 * p3;
+        var uy3 = ry2 * p3;
+        ux = px + (ux3 - px) * b;
+        uy = pz + (uy3 - pz) * b;
+      }
+      if (ux - n.radius < minX) minX = ux - n.radius;
+      if (ux + n.radius > maxX) maxX = ux + n.radius;
+      if (uy - n.radius < minY) minY = uy - n.radius;
+      if (uy + n.radius > maxY) maxY = uy + n.radius;
     }
+
+    // Account slightly for stratum rim label width on the right when in 3D
+    if (b > 0.2 && this.options.layerDepth >= 25 && list === this.visibleNodes) {
+      maxX += 58;
+    }
+
+    var bw = Math.max(maxX - minX, 180);
+    var bh = Math.max(maxY - minY, 180);
+    return clamp(Math.min((this.width * 0.80) / bw, (this.height * 0.78) / bh), 0.16, 2.1);
+  };
+
+  ObservatoryGraph.prototype._computeFitTarget = function (list) {
+    if (!list || list.length === 0) return { panX: 0, panY: 0, scale: 1 };
+    var cx = this.centroid.x;
+    var cy = this.centroid.y;
+    var cz = this.centroid.z;
+    var b = this.projBlend;
+    var cosY = Math.cos(this.cam.yaw);
+    var sinY = Math.sin(this.cam.yaw);
+    var cosP = Math.cos(this.cam.pitch);
+    var sinP = Math.sin(this.cam.pitch);
+    var focal = this.cam.focal;
+
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (var i = 0; i < list.length; i++) {
+      var n = list[i];
+      var px = n.x - cx;
+      var py = n.yLayer - cy;
+      var pz = n.z - cz;
+      var ux = px;
+      var uy = pz;
+      if (b > 0.001) {
+        var rx1 = px * cosY - pz * sinY;
+        var rz1 = px * sinY + pz * cosY;
+        var ry2 = py * cosP - rz1 * sinP;
+        var rz2 = py * sinP + rz1 * cosP;
+        var p3 = focal / Math.max(220, focal + rz2);
+        ux = px + (rx1 * p3 - px) * b;
+        uy = pz + (ry2 * p3 - pz) * b;
+      }
+      if (ux - n.radius < minX) minX = ux - n.radius;
+      if (ux + n.radius > maxX) maxX = ux + n.radius;
+      if (uy - n.radius < minY) minY = uy - n.radius;
+      if (uy + n.radius > maxY) maxY = uy + n.radius;
+    }
+
     var bw = Math.max(maxX - minX, 160);
     var bh = Math.max(maxY - minY, 160);
-    var targetScale = clamp(Math.min((this.width * 0.84) / bw, (this.height * 0.82) / bh), 0.16, 2.2);
-    var cx = (minX + maxX) * 0.5;
-    var cy = (minY + maxY) * 0.5;
+    var scale = clamp(Math.min((this.width * 0.78) / bw, (this.height * 0.76) / bh), 0.16, 2.2);
+    var midX = (minX + maxX) * 0.5;
+    var midY = (minY + maxY) * 0.5;
+    return { panX: -midX * scale, panY: -midY * scale, scale: scale };
+  };
+
+  ObservatoryGraph.prototype.fitNodes = function (list, animate) {
+    if (!list || list.length === 0) return;
+    if (list === this.visibleNodes) {
+      this._recomputeCentroid(list);
+    }
+    var target = this._computeFitTarget(list);
     if (animate === false) {
-      this.cam.x = cx;
-      this.cam.y = cy;
-      this.cam.scale = targetScale;
+      this.cam.panX = target.panX;
+      this.cam.panY = target.panY;
+      this.cam.scale = target.scale;
+      this.camAnim = null;
       this._emitZoom();
       this.render();
     } else {
-      this._animateCamera(cx, cy, targetScale);
+      this._animateCamera(target);
     }
   };
 
@@ -875,10 +1410,29 @@
     var n = this.nodeById.get(nodeId);
     if (!n) return;
     this.selectedId = nodeId;
-    var targetScale = Math.max(this.cam.scale, minScale || 1.15);
-    this._animateCamera(n.x, n.y, clamp(targetScale, 0.25, 2.4));
+    var targetScale = clamp(Math.max(this.cam.scale, minScale || 1.15), 0.25, 2.4);
+    var px = n.x - this.centroid.x;
+    var py = n.yLayer - this.centroid.y;
+    var pz = n.z - this.centroid.z;
+    var b = this.projBlend;
+    var p3 = this.projectPoint(px, py, pz, {
+      yaw: this.cam.yaw,
+      pitch: this.cam.pitch,
+      focal: this.cam.focal,
+      scale: 1,
+      panX: 0,
+      panY: 0
+    });
+    var ux = px + (p3.x1 * p3.persp - px) * b;
+    var uy = pz + (p3.y2 * p3.persp - pz) * b;
+    this._animateCamera({
+      panX: -ux * targetScale,
+      panY: -uy * targetScale,
+      scale: targetScale
+    });
   };
 
+  /* ---- Physics on Horizontal XZ Stratum Plane ---- */
   ObservatoryGraph.prototype._resolveCollisions = function (nodes) {
     var count = nodes.length;
     if (count < 2) return;
@@ -888,8 +1442,8 @@
     for (var i = 0; i < count; i++) {
       var n = nodes[i];
       var gx = Math.floor(n.x / cellSize);
-      var gy = Math.floor(n.y / cellSize);
-      var key = gx + "," + gy;
+      var gz = Math.floor(n.z / cellSize);
+      var key = gx + "," + gz;
       var cell = grid.get(key);
       if (!cell) {
         cell = [];
@@ -901,45 +1455,45 @@
     for (var a = 0; a < count; a++) {
       var na = nodes[a];
       var agx = Math.floor(na.x / cellSize);
-      var agy = Math.floor(na.y / cellSize);
+      var agz = Math.floor(na.z / cellSize);
       for (var ox = -1; ox <= 1; ox++) {
-        for (var oy = -1; oy <= 1; oy++) {
-          var bucket = grid.get((agx + ox) + "," + (agy + oy));
+        for (var oz = -1; oz <= 1; oz++) {
+          var bucket = grid.get((agx + ox) + "," + (agz + oz));
           if (!bucket) continue;
           for (var bi = 0; bi < bucket.length; bi++) {
             var b = bucket[bi];
             if (b <= a) continue;
             var nb = nodes[b];
             var dx = nb.x - na.x;
-            var dy = nb.y - na.y;
+            var dz = nb.z - na.z;
             var minDist = na.radius + nb.radius + 14;
-            var distSq = dx * dx + dy * dy;
+            var distSq = dx * dx + dz * dz;
             if (distSq >= minDist * minDist) continue;
             var dist = Math.sqrt(distSq);
-            var nx, ny;
+            var nx, nz;
             if (dist < 0.01) {
               var ang = (a * 2.39996 + b * 0.618) % (Math.PI * 2);
               nx = Math.cos(ang);
-              ny = Math.sin(ang);
+              nz = Math.sin(ang);
               dist = 0.01;
             } else {
               nx = dx / dist;
-              ny = dy / dist;
+              nz = dz / dist;
             }
             var overlap = (minDist - dist) * 0.52;
             var aFree = na.fx === null;
             var bFree = nb.fx === null;
             if (aFree && bFree) {
               na.x -= nx * overlap;
-              na.y -= ny * overlap;
+              na.z -= nz * overlap;
               nb.x += nx * overlap;
-              nb.y += ny * overlap;
+              nb.z += nz * overlap;
             } else if (aFree) {
               na.x -= nx * overlap * 2;
-              na.y -= ny * overlap * 2;
+              na.z -= nz * overlap * 2;
             } else if (bFree) {
               nb.x += nx * overlap * 2;
-              nb.y += ny * overlap * 2;
+              nb.z += nz * overlap * 2;
             }
           }
         }
@@ -947,7 +1501,6 @@
     }
   };
 
-  /* ---- Physics Step ---- */
   ObservatoryGraph.prototype._physicsStep = function () {
     var nodes = this.visibleNodes;
     var edges = this.visibleEdges;
@@ -955,24 +1508,23 @@
     if (count === 0) return;
 
     var alpha = this.alpha;
-    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    var minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
     for (var i = 0; i < count; i++) {
       var ni = nodes[i];
       if (ni.x < minX) minX = ni.x;
       if (ni.x > maxX) maxX = ni.x;
-      if (ni.y < minY) minY = ni.y;
-      if (ni.y > maxY) maxY = ni.y;
+      if (ni.z < minZ) minZ = ni.z;
+      if (ni.z > maxZ) maxZ = ni.z;
     }
 
     var cx = (minX + maxX) * 0.5;
-    var cy = (minY + maxY) * 0.5;
-    var half = Math.max(maxX - minX, maxY - minY, 240) * 0.55 + 24;
-    var qt = new QuadNode(cx, cy, half);
+    var cz = (minZ + maxZ) * 0.5;
+    var half = Math.max(maxX - minX, maxZ - minZ, 240) * 0.55 + 24;
+    var qt = new QuadNode(cx, cz, half);
     for (var q = 0; q < count; q++) {
       qtInsert(qt, nodes[q], 0);
     }
 
-    // Graph-scale repulsion so 20-node and 600-node vaults both breathe into airy constellations
     var repulseScale = Math.max(1.0, Math.sqrt(count / 45));
     var repulse = this.options.repulsion * 14 * repulseScale;
     var centerPull = 0.012 * alpha;
@@ -981,7 +1533,7 @@
       if (body.fx !== null) continue;
       qtApplyRepulsion(qt, body, repulse, 0.80, alpha);
       body.vx -= body.x * centerPull;
-      body.vy -= body.y * centerPull;
+      body.vz -= body.z * centerPull;
     }
 
     var autoLinkDist = Math.max(95, Math.min(180, 60 + 5 * Math.sqrt(count)));
@@ -991,8 +1543,8 @@
       var s = e.source;
       var t = e.target;
       var dx = t.x - s.x;
-      var dy = t.y - s.y;
-      var dist = Math.sqrt(dx * dx + dy * dy) || 0.01;
+      var dz = t.z - s.z;
+      var dist = Math.sqrt(dx * dx + dz * dz) || 0.01;
       var degA = (this.adjMap.get(s.id) ? this.adjMap.get(s.id).size : 0) || s.degree || 1;
       var degB = (this.adjMap.get(t.id) ? this.adjMap.get(t.id).size : 0) || t.degree || 1;
       var degNorm = Math.sqrt(Math.max(degA, degB, 1));
@@ -1001,59 +1553,87 @@
       var k = baseK / degNorm;
       var force = (dist - desired) * k * alpha;
       var fx = (dx / dist) * force;
-      var fy = (dy / dist) * force;
-      if (s.fx === null) { s.vx += fx; s.vy += fy; }
-      if (t.fx === null) { t.vx -= fx; t.vy -= fy; }
+      var fz = (dz / dist) * force;
+      if (s.fx === null) { s.vx += fx; s.vz += fz; }
+      if (t.fx === null) { t.vx -= fx; t.vz -= fz; }
     }
 
     var damping = 0.78;
     for (var m = 0; m < count; m++) {
       var b = nodes[m];
-      if (b.fx !== null && b.fy !== null) {
+      if (b.fx !== null && b.fz !== null) {
         b.x = b.fx;
-        b.y = b.fy;
+        b.z = b.fz;
         b.vx = 0;
-        b.vy = 0;
+        b.vz = 0;
         continue;
       }
       b.vx *= damping;
-      b.vy *= damping;
+      b.vz *= damping;
       b.vx = clamp(b.vx, -36, 36);
-      b.vy = clamp(b.vy, -36, 36);
+      b.vz = clamp(b.vz, -36, 36);
       b.x += b.vx;
-      b.y += b.vy;
+      b.z += b.vz;
     }
 
     this._resolveCollisions(nodes);
+    this._recomputeCentroid(nodes);
 
     this.alpha *= 0.968;
     if (this.alpha < 0.002) this.alpha = 0;
   };
 
-  /* ---- Loop ---- */
+  /* ---- Animation Loop ---- */
   ObservatoryGraph.prototype._ensureLoop = function () {
-    if (this.rafId || this.destroyed) return;
-    this.lastTime = performance.now();
+    if (this.rafId || this.destroyed || typeof requestAnimationFrame !== "function") return;
+    this.lastTime = nowMs();
     this.rafId = requestAnimationFrame(this._tick);
   };
 
   ObservatoryGraph.prototype._loop = function (now) {
     this.rafId = 0;
     if (this.destroyed) return;
-    var dt = Math.min((now - this.lastTime) / 1000, 0.05);
+    var dt = Math.min(Math.max((now - this.lastTime) / 1000, 0), 0.05);
     this.lastTime = now;
 
     var keepGoing = false;
 
+    if (this.projAnim) {
+      var pp = clamp((now - this.projAnim.start) / this.projAnim.duration, 0, 1);
+      var pe = 1 - Math.pow(1 - pp, 3);
+      this.projBlend = this.projAnim.startBlend + (this.projAnim.targetBlend - this.projAnim.startBlend) * pe;
+      if (pp >= 1) this.projAnim = null;
+      else keepGoing = true;
+    }
+
     if (this.camAnim) {
       var p = clamp((now - this.camAnim.start) / this.camAnim.duration, 0, 1);
       var ease = 1 - Math.pow(1 - p, 3);
-      this.cam.x = this.camAnim.sx + (this.camAnim.tx - this.camAnim.sx) * ease;
-      this.cam.y = this.camAnim.sy + (this.camAnim.ty - this.camAnim.sy) * ease;
-      this.cam.scale = this.camAnim.ss + (this.camAnim.ts - this.camAnim.ss) * ease;
+      this.cam.yaw = this.camAnim.syaw + (this.camAnim.tyaw - this.camAnim.syaw) * ease;
+      this.cam.pitch = this.camAnim.spitch + (this.camAnim.tpitch - this.camAnim.spitch) * ease;
+      this.cam.panX = this.camAnim.spanX + (this.camAnim.tpanX - this.camAnim.spanX) * ease;
+      this.cam.panY = this.camAnim.spanY + (this.camAnim.tpanY - this.camAnim.spanY) * ease;
+      this.cam.scale = this.camAnim.sscale + (this.camAnim.tscale - this.camAnim.sscale) * ease;
       this._emitZoom();
       if (p >= 1) this.camAnim = null;
       else keepGoing = true;
+    }
+
+    if (!this.pointer.down && !this.reducedMotion && this.options.projection === "3d") {
+      if (Math.abs(this.orbitVel.yaw) > 0.0002 || Math.abs(this.orbitVel.pitch) > 0.0002) {
+        this.cam.yaw += this.orbitVel.yaw;
+        this.cam.pitch = clamp(this.cam.pitch + this.orbitVel.pitch, -PITCH_LIMIT, PITCH_LIMIT);
+        this.orbitVel.yaw *= 0.90;
+        this.orbitVel.pitch *= 0.90;
+        keepGoing = true;
+      } else {
+        this.orbitVel.yaw = 0;
+        this.orbitVel.pitch = 0;
+      }
+      if (this.options.autoOrbit && !this.camAnim) {
+        this.cam.yaw += dt * 0.14;
+        keepGoing = true;
+      }
     }
 
     if (!this.paused && this.alpha > 0.002) {
@@ -1073,37 +1653,20 @@
     }
   };
 
-  /* ---- Coordinate Conversion ---- */
-  ObservatoryGraph.prototype._worldToScreen = function (wx, wy) {
-    return {
-      x: (wx - this.cam.x) * this.cam.scale + this.width * 0.5,
-      y: (wy - this.cam.y) * this.cam.scale + this.height * 0.5
-    };
-  };
-
-  ObservatoryGraph.prototype._screenToWorld = function (sx, sy) {
-    return {
-      x: (sx - this.width * 0.5) / this.cam.scale + this.cam.x,
-      y: (sy - this.height * 0.5) / this.cam.scale + this.cam.y
-    };
-  };
-
+  /* ---- Picking (Front-to-Back in Projected Screen Space) ---- */
   ObservatoryGraph.prototype._pickNode = function (sx, sy) {
-    var w = this._screenToWorld(sx, sy);
-    var best = null;
-    var bestDist = Infinity;
-    for (var i = this.visibleNodes.length - 1; i >= 0; i--) {
-      var n = this.visibleNodes[i];
-      var hitR = Math.max(n.radius + 5 / this.cam.scale, 8 / this.cam.scale);
-      var dx = w.x - n.x;
-      var dy = w.y - n.y;
-      var d2 = dx * dx + dy * dy;
-      if (d2 <= hitR * hitR && d2 < bestDist) {
-        best = n;
-        bestDist = d2;
+    var proj = this._projList;
+    // _projList is sorted back-to-front (largest z2 -> smallest z2); iterate reverse for frontmost first
+    for (var i = proj.length - 1; i >= 0; i--) {
+      var p = proj[i];
+      var hitR = Math.max(p.rScreen + 5, 9);
+      var dx = sx - p.sx;
+      var dy = sy - p.sy;
+      if (dx * dx + dy * dy <= hitR * hitR) {
+        return p.node;
       }
     }
-    return best;
+    return null;
   };
 
   ObservatoryGraph.prototype._pickSemanticEdge = function (sx, sy) {
@@ -1113,23 +1676,70 @@
     for (var i = 0; i < this.visibleEdges.length; i++) {
       var e = this.visibleEdges[i];
       if (e.type !== "semantic") continue;
-      var s = this._worldToScreen(e.source.x, e.source.y);
-      var t = this._worldToScreen(e.target.x, e.target.y);
-      var mx = (s.x + t.x) * 0.5;
-      var my = (s.y + t.y) * 0.5;
-      var dx = t.x - s.x;
-      var dy = t.y - s.y;
+      var ps = this._projById.get(e.source.id);
+      var pt = this._projById.get(e.target.id);
+      if (!ps || !pt) continue;
+      var mx = (ps.sx + pt.sx) * 0.5;
+      var my = (ps.sy + pt.sy) * 0.5;
+      var dx = pt.sx - ps.sx;
+      var dy = pt.sy - ps.sy;
       var len = Math.hypot(dx, dy) || 1;
       var offset = Math.min(28, len * 0.14) * e.curveDir;
       var cx = mx - (dy / len) * offset;
       var cy = my + (dx / len) * offset;
-      var d2 = distToQuadCurveSq(sx, sy, s.x, s.y, cx, cy, t.x, t.y);
+      var d2 = distToQuadCurveSq(sx, sy, ps.sx, ps.sy, cx, cy, pt.sx, pt.sy);
       if (d2 < bestD2) {
         bestD2 = d2;
         best = e;
       }
     }
     return best;
+  };
+
+  ObservatoryGraph.prototype._dragNodeOnStratum = function (node, sx, sy, dsx, dsy) {
+    if (this.projBlend < 0.05) {
+      node.x += dsx / this.cam.scale;
+      node.z += dsy / this.cam.scale;
+      node.fx = node.x;
+      node.fz = node.z;
+      return;
+    }
+
+    var py = node.yLayer - this.centroid.y;
+    var cosY = Math.cos(this.cam.yaw);
+    var sinY = Math.sin(this.cam.yaw);
+    var cosP = Math.cos(this.cam.pitch);
+    var sinP = Math.sin(this.cam.pitch);
+    var focal = this.cam.focal;
+    var u = (sx - this.width * 0.5 - this.cam.panX) / this.cam.scale;
+    var v = (sy - this.height * 0.5 - this.cam.panY) / this.cam.scale;
+    var denom = v * cosP + focal * sinP;
+
+    if (Math.abs(denom) > 120 && this.projBlend > 0.85) {
+      var z1 = (focal * py * cosP - v * (focal + py * sinP)) / denom;
+      var z2 = py * sinP + z1 * cosP;
+      if (focal + z2 >= 260) {
+        var persp = focal / (focal + z2);
+        var x1 = u / persp;
+        var wx = x1 * cosY + z1 * sinY;
+        var wz = -x1 * sinY + z1 * cosY;
+        node.x = this.centroid.x + wx;
+        node.z = this.centroid.z + wz;
+        node.fx = node.x;
+        node.fz = node.z;
+        return;
+      }
+    }
+
+    // Fallback near edge-on camera angles: inverse-yaw screen-plane delta
+    var pRec = this._projById.get(node.id);
+    var pScale = (pRec ? pRec.persp : 1) * this.cam.scale;
+    var dx1 = dsx / Math.max(pScale, 0.05);
+    var dz1 = dsy / Math.max(pScale * Math.max(Math.abs(sinP), 0.35), 0.05);
+    node.x += dx1 * cosY + dz1 * sinY;
+    node.z += -dx1 * sinY + dz1 * cosY;
+    node.fx = node.x;
+    node.fz = node.z;
   };
 
   /* ---- Pointer Events ---- */
@@ -1139,9 +1749,11 @@
   };
 
   ObservatoryGraph.prototype._handlePointerDown = function (evt) {
-    if (evt.button !== 0) return;
+    if (evt.button !== 0 && evt.button !== 1 && evt.button !== 2) return;
+    if (evt.button === 1 || evt.button === 2) evt.preventDefault();
+
     var pos = this._canvasPos(evt);
-    var node = this._pickNode(pos.x, pos.y);
+    var node = evt.button === 0 ? this._pickNode(pos.x, pos.y) : null;
     this.pointer.down = true;
     this.pointer.dragged = false;
     this.pointer.id = evt.pointerId;
@@ -1151,13 +1763,23 @@
     this.pointer.lastY = pos.y;
     this.pointer.node = node;
     this.camAnim = null;
+    this.orbitVel.yaw = 0;
+    this.orbitVel.pitch = 0;
+
     if (node) {
+      this.pointer.mode = "node";
       node.fx = node.x;
-      node.fy = node.y;
-      this.canvas.classList.add("is-dragging");
+      node.fz = node.z;
+    } else if (this.options.projection === "3d" && evt.button === 0 && !evt.shiftKey) {
+      this.pointer.mode = "orbit";
+      if (this.options.autoOrbit) {
+        this.options.autoOrbit = false;
+        this._emitAutoOrbitState();
+      }
     } else {
-      this.canvas.classList.add("is-dragging");
+      this.pointer.mode = "pan";
     }
+    this.canvas.classList.add("is-dragging");
   };
 
   ObservatoryGraph.prototype._handlePointerMove = function (evt) {
@@ -1170,19 +1792,25 @@
       if (Math.hypot(pos.x - this.pointer.startX, pos.y - this.pointer.startY) > 3) {
         this.pointer.dragged = true;
       }
-      if (this.pointer.node) {
-        var w = this._screenToWorld(pos.x, pos.y);
-        this.pointer.node.fx = w.x;
-        this.pointer.node.fy = w.y;
-        this.pointer.node.x = w.x;
-        this.pointer.node.y = w.y;
+
+      if (this.pointer.mode === "node" && this.pointer.node) {
+        this._dragNodeOnStratum(this.pointer.node, pos.x, pos.y, dx, dy);
         if (!this.paused) {
-          this.alpha = Math.max(this.alpha, 0.18);
+          this.alpha = Math.max(this.alpha, 0.16);
           this._ensureLoop();
         }
+      } else if (this.pointer.mode === "orbit") {
+        var dYaw = dx * 0.0065;
+        var dPitch = dy * 0.0055;
+        this.cam.yaw += dYaw;
+        this.cam.pitch = clamp(this.cam.pitch + dPitch, -PITCH_LIMIT, PITCH_LIMIT);
+        if (!this.reducedMotion) {
+          this.orbitVel.yaw = dYaw * 0.65;
+          this.orbitVel.pitch = dPitch * 0.65;
+        }
       } else {
-        this.cam.x -= dx / this.cam.scale;
-        this.cam.y -= dy / this.cam.scale;
+        this.cam.panX += dx;
+        this.cam.panY += dy;
       }
       this._hideTooltip();
       this.render();
@@ -1213,6 +1841,7 @@
     if (!this.pointer.down || evt.pointerId !== this.pointer.id) return;
     var dragged = this.pointer.dragged;
     var node = this.pointer.node;
+    var mode = this.pointer.mode;
     this.pointer.down = false;
     this.pointer.id = null;
     this.pointer.node = null;
@@ -1220,15 +1849,20 @@
 
     if (node) {
       node.fx = null;
-      node.fy = null;
+      node.fz = null;
+    }
+
+    if (mode === "orbit" && !this.reducedMotion &&
+      (Math.abs(this.orbitVel.yaw) > 0.0005 || Math.abs(this.orbitVel.pitch) > 0.0005)) {
+      this._ensureLoop();
     }
 
     if (!dragged && node) {
-      var now = performance.now();
+      var now = nowMs();
       if (this.lastClickNodeId === node.id && (now - this.lastClickTime) < 340) {
         this.lastClickTime = 0;
         this.lastClickNodeId = null;
-        this.enterEgo(node.id, 1);
+        this.setDepthFilter(node.id, 1);
       } else {
         this.lastClickTime = now;
         this.lastClickNodeId = node.id;
@@ -1261,51 +1895,136 @@
     this.zoomBy(factor, pos.x, pos.y);
   };
 
+  /* ---- 3D Hologram Stratum Rings ---- */
+  ObservatoryGraph.prototype._drawStratumRings = function (ctx, c) {
+    if (this.projBlend < 0.04 || this.options.layerDepth < 25 || this.visibleNodes.length === 0) {
+      return 0;
+    }
+
+    var presentFloors = new Set();
+    for (var i = 0; i < this.visibleNodes.length; i++) {
+      presentFloors.add(this.visibleNodes[i].floorIndex);
+    }
+
+    var ringEntries = [];
+    var r = this.ringRadius;
+    var segs = 64;
+    var cy = this.centroid.y;
+    var depth = this.options.layerDepth;
+
+    for (var s = 0; s < STRATA.length; s++) {
+      var st = STRATA[s];
+      if (st.index === 3 && !this.options.showArchives && !presentFloors.has(3)) continue;
+      if (this.egoSet && !presentFloors.has(st.index)) continue;
+
+      var py = st.mult * depth - cy;
+      var centerProj = this.projectPoint(0, py, 0);
+      var pts = new Array(segs);
+      var rightPt = null;
+      for (var k = 0; k < segs; k++) {
+        var ang = (k / segs) * Math.PI * 2;
+        var pt = this.projectPoint(Math.cos(ang) * r, py, Math.sin(ang) * r);
+        pts[k] = pt;
+        if (!rightPt || pt.sx > rightPt.sx) rightPt = pt;
+      }
+      ringEntries.push({
+        label: st.label,
+        z2: centerProj.z2,
+        pts: pts,
+        rightPt: rightPt,
+        active: presentFloors.has(st.index)
+      });
+    }
+
+    // Back-to-front by layer center depth
+    ringEntries.sort(function (a, b) { return b.z2 - a.z2; });
+
+    ctx.save();
+    ctx.setLineDash([5, 6]);
+    ctx.lineWidth = 1;
+    ctx.font = '500 10px "JetBrains Mono", "SF Mono", "Menlo", monospace';
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+
+    for (var ri = 0; ri < ringEntries.length; ri++) {
+      var re = ringEntries[ri];
+      var ringAlpha = this.projBlend * (re.active ? 1 : 0.55);
+      ctx.globalAlpha = ringAlpha;
+      ctx.beginPath();
+      for (var pi = 0; pi < re.pts.length; pi++) {
+        if (pi === 0) ctx.moveTo(re.pts[pi].sx, re.pts[pi].sy);
+        else ctx.lineTo(re.pts[pi].sx, re.pts[pi].sy);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = c.ringStroke;
+      ctx.stroke();
+
+      if (re.rightPt && this.width > 520) {
+        ctx.setLineDash([]);
+        ctx.fillStyle = c.ringLabel;
+        ctx.globalAlpha = ringAlpha * 0.92;
+        ctx.fillText(re.label, re.rightPt.sx + 9, re.rightPt.sy);
+        ctx.setLineDash([5, 6]);
+      }
+    }
+    ctx.restore();
+    return ringEntries.length;
+  };
+
   /* ---- Rendering ---- */
   ObservatoryGraph.prototype.render = function () {
     var ctx = this.ctx;
     var w = this.width;
     var h = this.height;
-    if (w <= 0 || h <= 0) return;
+    if (!ctx || w <= 0 || h <= 0) return;
 
     var c = this.colors;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
-    // 1. Canvas void background
+    // 1. Canvas background
     ctx.fillStyle = c.canvas;
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle radial observatory depth
     var grad = ctx.createRadialGradient(w * 0.5, h * 0.48, 20, w * 0.5, h * 0.48, Math.max(w, h) * 0.65);
     grad.addColorStop(0, c.vignette);
     grad.addColorStop(1, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
 
-    // 2. Zoom-adaptive dotted grid
+    // 2. Subtle zoom-adaptive dot grid (faded gently in 3D mode)
     var stepWorld = 48;
     if (this.cam.scale < 0.45) stepWorld = 120;
     else if (this.cam.scale < 0.8) stepWorld = 72;
     var stepScreen = stepWorld * this.cam.scale;
-    if (stepScreen >= 18) {
-      var offX = ((-this.cam.x * this.cam.scale + w * 0.5) % stepScreen + stepScreen) % stepScreen;
-      var offY = ((-this.cam.y * this.cam.scale + h * 0.5) % stepScreen + stepScreen) % stepScreen;
+    if (stepScreen >= 20) {
+      var offX = ((this.cam.panX + w * 0.5) % stepScreen + stepScreen) % stepScreen;
+      var offY = ((this.cam.panY + h * 0.5) % stepScreen + stepScreen) % stepScreen;
+      ctx.globalAlpha = 1 - this.projBlend * 0.45;
       ctx.fillStyle = c.gridDot;
       for (var gx = offX; gx < w; gx += stepScreen) {
         for (var gy = offY; gy < h; gy += stepScreen) {
-          ctx.fillRect(gx - 0.75, gy - 0.75, 1.5, 1.5);
+          ctx.fillRect(gx - 0.7, gy - 0.7, 1.4, 1.4);
         }
       }
+      ctx.globalAlpha = 1;
     }
+
+    // 3. Compute 2D/3D blended projections & sort back-to-front
+    this._computeProjections();
+    var projList = this._projList;
+    var projById = this._projById;
+
+    // 4. 3D Hologram Stratum Rings (behind constellation)
+    var ringsDrawn = this._drawStratumRings(ctx, c);
 
     var focusId = this.hoveredNode ? this.hoveredNode.id : null;
     var focusNeighbors = focusId ? (this.adjMap.get(focusId) || new Set()) : null;
     var hasSearch = this.searchMatches.size > 0;
     var hasFilter = Boolean(this.activeFilter && this.activeFilter.mode === this.options.colorBy);
+    var isDepthFocus = Boolean(this.egoCenterId && (this.egoHops === 1 || this.egoHops === 2));
 
-    // Helper: determines alpha opacity for a node
     var self = this;
-    function nodeAlpha(n) {
+    function nodeFocusAlpha(n) {
       if (focusId) {
         if (n.id === focusId || focusNeighbors.has(n.id)) return 1;
         return 0.14;
@@ -1317,54 +2036,72 @@
       if (hasFilter) {
         return self.getNodeGroupKey(n) === self.activeFilter.key ? 1 : 0.16;
       }
-      if (n.is_archive && n.id !== self.selectedId) return 0.74;
+      if (n.is_archive && n.id !== self.selectedId) return 0.72;
       return 1;
     }
 
-    // 3. Edges (wikilinks then semantic bridges)
-    var edges = this.visibleEdges;
-    for (var i = 0; i < edges.length; i++) {
-      var e = edges[i];
-      if (e.type === "semantic") continue;
-      var s = this._worldToScreen(e.source.x, e.source.y);
-      var t = this._worldToScreen(e.target.x, e.target.y);
+    // 5. Sort edges back-to-front (painter's algorithm)
+    var edgeRecords = [];
+    for (var ei = 0; ei < this.visibleEdges.length; ei++) {
+      var e = this.visibleEdges[ei];
+      var ps = projById.get(e.source.id);
+      var pt = projById.get(e.target.id);
+      if (!ps || !pt) continue;
       if (
-        (s.x < -80 && t.x < -80) || (s.x > w + 80 && t.x > w + 80) ||
-        (s.y < -80 && t.y < -80) || (s.y > h + 80 && t.y > h + 80)
+        (ps.sx < -90 && pt.sx < -90) || (ps.sx > w + 90 && pt.sx > w + 90) ||
+        (ps.sy < -90 && pt.sy < -90) || (ps.sy > h + 90 && pt.sy > h + 90)
       ) continue;
+      edgeRecords.push({
+        edge: e,
+        ps: ps,
+        pt: pt,
+        avgZ: (ps.z2 + pt.z2) * 0.5,
+        avgFog: (ps.fog + pt.fog) * 0.5
+      });
+    }
+    edgeRecords.sort(function (a, bRec) { return bRec.avgZ - a.avgZ; });
+
+    // Draw wikilinks then semantic bridges (back-to-front inside each pass)
+    var edgesDrawn = 0;
+    for (var wi = 0; wi < edgeRecords.length; wi++) {
+      var wr = edgeRecords[wi];
+      var we = wr.edge;
+      if (we.type === "semantic") continue;
+      var wps = wr.ps;
+      var wpt = wr.pt;
 
       var isActive = false;
-      var edgeOpacity = 1;
+      var edgeOpacity = wr.avgFog;
       if (focusId) {
-        isActive = (e.source.id === focusId || e.target.id === focusId);
-        edgeOpacity = isActive ? 1 : 0.14;
-      } else if (this.selectedId && (e.source.id === this.selectedId || e.target.id === this.selectedId)) {
+        isActive = (we.source.id === focusId || we.target.id === focusId);
+        edgeOpacity = isActive ? 1 : 0.10 * wr.avgFog;
+      } else if (this.selectedId && (we.source.id === this.selectedId || we.target.id === this.selectedId)) {
         isActive = true;
         edgeOpacity = 1;
       } else if (hasSearch) {
-        var bothMatch = this.searchMatches.has(e.source.id) && this.searchMatches.has(e.target.id);
+        var bothMatch = this.searchMatches.has(we.source.id) && this.searchMatches.has(we.target.id);
         isActive = bothMatch;
-        edgeOpacity = bothMatch ? 0.85 : 0.18;
+        edgeOpacity = bothMatch ? 0.88 : 0.12 * wr.avgFog;
       } else if (hasFilter) {
-        var sMatch = this.getNodeGroupKey(e.source) === this.activeFilter.key;
-        var tMatch = this.getNodeGroupKey(e.target) === this.activeFilter.key;
-        edgeOpacity = (sMatch && tMatch) ? 1 : (sMatch || tMatch ? 0.45 : 0.14);
+        var sMatch = this.getNodeGroupKey(we.source) === this.activeFilter.key;
+        var tMatch = this.getNodeGroupKey(we.target) === this.activeFilter.key;
+        edgeOpacity = (sMatch && tMatch) ? wr.avgFog : (sMatch || tMatch ? 0.38 * wr.avgFog : 0.10);
       }
 
       ctx.beginPath();
-      ctx.moveTo(s.x, s.y);
-      ctx.lineTo(t.x, t.y);
+      ctx.moveTo(wps.sx, wps.sy);
+      ctx.lineTo(wpt.sx, wpt.sy);
       ctx.strokeStyle = isActive ? c.edgeActive : c.edgeBase;
-      ctx.globalAlpha = edgeOpacity;
-      ctx.lineWidth = isActive ? 1.5 : 0.95;
+      ctx.globalAlpha = clamp(edgeOpacity, 0, 1);
+      ctx.lineWidth = isActive ? 1.45 : (0.85 * clamp(wr.avgFog + 0.25, 0.65, 1.0));
       ctx.stroke();
+      edgesDrawn++;
 
-      // Subtle directional arrowhead on highlighted edges
-      if (isActive || this.cam.scale > 1.35) {
-        var ang = Math.atan2(t.y - s.y, t.x - s.x);
-        var tr = e.target.radius * clamp(this.cam.scale, 0.42, 1.35) + 4;
-        var ax = t.x - Math.cos(ang) * tr;
-        var ay = t.y - Math.sin(ang) * tr;
+      if (isActive || (this.cam.scale > 1.38 && isDepthFocus)) {
+        var ang = Math.atan2(wpt.sy - wps.sy, wpt.sx - wps.sx);
+        var tr = wpt.rScreen + 3.5;
+        var ax = wpt.sx - Math.cos(ang) * tr;
+        var ay = wpt.sy - Math.sin(ang) * tr;
         var aLen = isActive ? 6 : 4.5;
         ctx.beginPath();
         ctx.moveTo(ax, ay);
@@ -1378,136 +2115,152 @@
 
     // Semantic bridges (dashed curved bioluminescent teal arcs)
     ctx.setLineDash([4, 4]);
-    for (var b = 0; b < edges.length; b++) {
-      var be = edges[b];
+    for (var bi = 0; bi < edgeRecords.length; bi++) {
+      var br = edgeRecords[bi];
+      var be = br.edge;
       if (be.type !== "semantic") continue;
-      var bs = this._worldToScreen(be.source.x, be.source.y);
-      var bt = this._worldToScreen(be.target.x, be.target.y);
-      var mx = (bs.x + bt.x) * 0.5;
-      var my = (bs.y + bt.y) * 0.5;
-      var dx = bt.x - bs.x;
-      var dy = bt.y - bs.y;
+      var bps = br.ps;
+      var bpt = br.pt;
+      var mx = (bps.sx + bpt.sx) * 0.5;
+      var my = (bps.sy + bpt.sy) * 0.5;
+      var dx = bpt.sx - bps.sx;
+      var dy = bpt.sy - bps.sy;
       var len = Math.hypot(dx, dy) || 1;
       var offset = Math.min(34, len * 0.16) * be.curveDir;
-      var cx = mx - (dy / len) * offset;
-      var cy = my + (dx / len) * offset;
+      var cxCurve = mx - (dy / len) * offset;
+      var cyCurve = my + (dx / len) * offset;
 
       var isHoveredEdge = (this.hoveredEdge === be);
       var isConnectedFocus = focusId && (be.source.id === focusId || be.target.id === focusId);
       var isSelectedEdge = this.selectedId && (be.source.id === this.selectedId || be.target.id === this.selectedId);
       var bBright = isHoveredEdge || isConnectedFocus || isSelectedEdge;
-      var bAlpha = 1;
+      var bAlpha = br.avgFog;
       if (bBright) bAlpha = 1;
-      else if (focusId) bAlpha = 0.12;
+      else if (focusId) bAlpha = 0.10 * br.avgFog;
       else if (hasSearch) {
         var bothBMatch = this.searchMatches.has(be.source.id) && this.searchMatches.has(be.target.id);
         bBright = bothBMatch;
-        bAlpha = bothBMatch ? 0.92 : 0.16;
-      } else if (hasFilter) bAlpha = 0.22;
+        bAlpha = bothBMatch ? 0.92 : 0.14 * br.avgFog;
+      } else if (hasFilter) bAlpha = 0.22 * br.avgFog;
 
       ctx.beginPath();
-      ctx.moveTo(bs.x, bs.y);
-      ctx.quadraticCurveTo(cx, cy, bt.x, bt.y);
+      ctx.moveTo(bps.sx, bps.sy);
+      ctx.quadraticCurveTo(cxCurve, cyCurve, bpt.sx, bpt.sy);
       ctx.strokeStyle = bBright ? c.bridgeActive : c.bridgeBase;
-      ctx.globalAlpha = bAlpha;
-      ctx.lineWidth = bBright ? 1.9 : 1.25;
+      ctx.globalAlpha = clamp(bAlpha, 0, 1);
+      ctx.lineWidth = bBright ? 1.85 : 1.15;
       ctx.stroke();
+      edgesDrawn++;
     }
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
 
-    // 4. Search pulse rings + Node halos + Node circles
-    var nodes = this.visibleNodes;
-    var scaleFactor = clamp(this.cam.scale, 0.42, 1.35);
+    // 6. Nodes back-to-front with perspective scaling & depth-of-field fog
+    var nodesDrawn = 0;
+    for (var ni = 0; ni < projList.length; ni++) {
+      var rec = projList[ni];
+      var node = rec.node;
+      if (rec.sx < -50 || rec.sx > w + 50 || rec.sy < -50 || rec.sy > h + 50) continue;
 
-    for (var ni = 0; ni < nodes.length; ni++) {
-      var node = nodes[ni];
-      var sp = this._worldToScreen(node.x, node.y);
-      if (sp.x < -50 || sp.x > w + 50 || sp.y < -50 || sp.y > h + 50) continue;
-
-      var r = Math.max(2.2, node.radius * scaleFactor);
+      var r = rec.rScreen;
       var col = this.getNodeColor(node);
-      var alpha = nodeAlpha(node);
       var isSel = node.id === this.selectedId;
       var isHov = node.id === focusId;
       var isEgo = node.id === this.egoCenterId;
       var matchInfo = this.searchMatches.get(node.id);
+      var focusAlpha = nodeFocusAlpha(node);
+      var alpha = (isSel || isHov || isEgo || matchInfo)
+        ? focusAlpha
+        : clamp(focusAlpha * rec.fog, 0.10, 1);
 
-      // Search match luminous ring
       if (matchInfo) {
         var rankBoost = clamp(1 - (matchInfo.rank || 0) * 0.05, 0.55, 1);
         var pulse = this.reducedMotion ? 0.5 : (0.5 + 0.5 * Math.sin(this.pulsePhase - (matchInfo.rank || 0) * 0.4));
-        var ringR = r + 5 + pulse * 8 * rankBoost;
+        var ringR = r + 4.5 + pulse * 7.5 * rankBoost;
         ctx.beginPath();
-        ctx.arc(sp.x, sp.y, ringR, 0, Math.PI * 2);
+        ctx.arc(rec.sx, rec.sy, ringR, 0, Math.PI * 2);
         ctx.strokeStyle = c.cobalt;
         ctx.globalAlpha = this.reducedMotion ? 0.72 : (0.28 + (1 - pulse) * 0.55);
         ctx.lineWidth = this.reducedMotion ? 1.8 : 2;
         ctx.stroke();
       }
 
-      // Subtle luminous outer halo for hubs / selected / hovered / ego
-      if (isSel || isHov || isEgo || (node.degree >= 6 && alpha > 0.5)) {
-        var haloR = r + (isSel || isHov || isEgo ? 9 : 6.5);
-        var hg = ctx.createRadialGradient(sp.x, sp.y, r * 0.45, sp.x, sp.y, haloR);
-        hg.addColorStop(0, hexToRgba(col, isSel || isHov ? 0.40 : 0.16));
+      if (isSel || isHov || isEgo || (node.degree >= 6 && alpha > 0.52)) {
+        var haloR = r + (isSel || isHov || isEgo ? 9.5 : 6.0 * rec.persp);
+        var hg = ctx.createRadialGradient(rec.sx, rec.sy, r * 0.4, rec.sx, rec.sy, haloR);
+        hg.addColorStop(0, hexToRgba(col, isSel || isHov || isEgo ? 0.38 : (c.isLight ? 0.18 : 0.16)));
         hg.addColorStop(1, hexToRgba(col, 0));
         ctx.globalAlpha = alpha;
         ctx.fillStyle = hg;
         ctx.beginPath();
-        ctx.arc(sp.x, sp.y, haloR, 0, Math.PI * 2);
+        ctx.arc(rec.sx, rec.sy, haloR, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // Main circle
       ctx.globalAlpha = alpha;
       ctx.beginPath();
-      ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
+      ctx.arc(rec.sx, rec.sy, r, 0, Math.PI * 2);
       ctx.fillStyle = col;
       ctx.fill();
-      ctx.lineWidth = isSel || isHov || isEgo ? 2.1 : 1.05;
+      ctx.lineWidth = isSel || isHov || isEgo ? 2.1 : (c.isLight ? 1.2 : 1.0);
       ctx.strokeStyle = isSel || isHov || isEgo ? c.ink : c.nodeStroke;
       ctx.stroke();
+      if (c.isLight && !(isSel || isHov || isEgo) && r >= 4.2 && alpha > 0.5) {
+        ctx.beginPath();
+        ctx.arc(rec.sx, rec.sy, r + 0.85, 0, Math.PI * 2);
+        ctx.lineWidth = 0.7;
+        ctx.strokeStyle = c.nodeHaloBorder;
+        ctx.stroke();
+      }
+      nodesDrawn++;
     }
     ctx.globalAlpha = 1;
 
-    // 5. Unified strict bounding-box label collision culling (zero overlap)
+    // 7. Aggressive Label Diet with generous collision padding (0 overlaps)
+    var labelsDrawn = 0;
+    var placedBoxes = [];
+
     if (this.options.showLabels) {
-      var placedBoxes = [];
       var activeId = focusId || this.selectedId;
       var activeNeighbors = activeId ? (this.adjMap.get(activeId) || new Set()) : null;
-      var maxTraceLabels = this.cam.scale < 0.85 ? 14 : 30;
+      var isInteractiveFocus = Boolean(focusId || hasSearch || isDepthFocus);
+      var padX = 14;
+      var padY = 18;
+
+      var overviewCap = 12;
+      if (this.cam.scale >= 1.15) {
+        overviewCap = 36;
+      } else if (this.cam.scale >= 0.95) {
+        overviewCap = Math.round(12 + ((this.cam.scale - 0.95) / 0.20) * 24);
+      }
+
+      var maxTraceLabels = 12;
+      var maxDepthLabels = 24;
       var traceLabelsDrawn = 0;
+      var depthLabelsDrawn = 0;
+      var overviewLabelsDrawn = 0;
 
-      // Build prioritized candidate list:
-      // 1. hovered / selected / ego center
-      // 2. search trace hits (sorted by rank #1, #2, #3...)
-      // 3. 1-hop neighbors of hovered / selected
-      // 4. high-degree hub nodes (scale >= 0.45) & normal nodes (scale >= 0.95)
-      var tier1 = [];
-      var tier2 = [];
-      var tier3 = [];
-      var tier4 = [];
+      var tier1 = []; // hovered / selected / ego center
+      var tier2 = []; // search trace hits
+      var tier3 = []; // 1-hop neighbors / depth focus nodes
+      var tier4 = []; // overview priority hubs (Core/MOC first, then degree)
 
-      for (var ci = 0; ci < nodes.length; ci++) {
-        var cn = nodes[ci];
+      for (var ci = 0; ci < this.visibleNodes.length; ci++) {
+        var cn = this.visibleNodes[ci];
         if (cn.id === focusId || cn.id === this.selectedId || cn.id === this.egoCenterId) {
           tier1.push(cn);
         } else if (this.searchMatches.has(cn.id)) {
           tier2.push(cn);
-        } else if (activeNeighbors && activeNeighbors.has(cn.id)) {
+        } else if (isDepthFocus || (focusId && activeNeighbors && activeNeighbors.has(cn.id))) {
           tier3.push(cn);
-        } else {
-          var isHub = cn.degree >= 6;
-          if ((isHub && this.cam.scale >= 0.45) || this.cam.scale >= 0.95) {
-            tier4.push(cn);
-          }
+        } else if (!isInteractiveFocus) {
+          tier4.push(cn);
         }
       }
 
       tier1.sort(function (a, b) {
-        var pa = (a.id === focusId ? 3 : 0) + (a.id === self.selectedId ? 2 : 0) + (a.id === self.egoCenterId ? 1 : 0);
-        var pb = (b.id === focusId ? 3 : 0) + (b.id === self.selectedId ? 2 : 0) + (b.id === self.egoCenterId ? 1 : 0);
+        var pa = (a.id === focusId ? 4 : 0) + (a.id === self.selectedId ? 2 : 0) + (a.id === self.egoCenterId ? 1 : 0);
+        var pb = (b.id === focusId ? 4 : 0) + (b.id === self.selectedId ? 2 : 0) + (b.id === self.egoCenterId ? 1 : 0);
         return pb - pa;
       });
       tier2.sort(function (a, b) {
@@ -1516,81 +2269,112 @@
         return (ra !== undefined ? ra : 999) - (rb !== undefined ? rb : 999);
       });
       tier3.sort(function (a, b) { return (b.degree || 0) - (a.degree || 0); });
-      tier4.sort(function (a, b) { return (b.degree || 0) - (a.degree || 0); });
+      tier4.sort(function (a, b) {
+        var aCore = self._tierFloor(a) === 0 ? 1 : 0;
+        var bCore = self._tierFloor(b) === 0 ? 1 : 0;
+        if (aCore !== bCore) return bCore - aCore;
+        return (b.degree || 0) - (a.degree || 0);
+      });
 
       var candidates = tier1.concat(tier2, tier3, tier4);
 
-      ctx.font = '500 11.5px "Pretendard Variable", "Pretendard", "Apple SD Gothic Neo", "Inter", system-ui, sans-serif';
+      ctx.font = '500 11px "Pretendard Variable", "Pretendard", "Apple SD Gothic Neo", "Inter", system-ui, sans-serif';
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
 
       for (var li = 0; li < candidates.length; li++) {
         var ln = candidates[li];
+        var lp = projById.get(ln.id);
+        if (!lp) continue;
+        if (lp.sx < -90 || lp.sx > w + 90 || lp.sy < -40 || lp.sy > h + 40) continue;
+
         var isSingleFocus = (ln.id === focusId || ln.id === this.selectedId);
         var isEgoLabel = (ln.id === this.egoCenterId);
         var matchMeta = this.searchMatches.get(ln.id);
         var isTraceHit = Boolean(matchMeta);
-        var isNeighbor = Boolean(activeNeighbors && activeNeighbors.has(ln.id));
-        var isPriority = isSingleFocus || isEgoLabel || isTraceHit;
+        var isNeighbor = Boolean(focusId && activeNeighbors && activeNeighbors.has(ln.id));
+        var isPriority = isSingleFocus || isEgoLabel || isTraceHit || isDepthFocus;
 
         if (isTraceHit && !isSingleFocus && !isEgoLabel && traceLabelsDrawn >= maxTraceLabels) {
           continue;
         }
-
-        var lp = this._worldToScreen(ln.x, ln.y);
-        if (lp.x < -80 || lp.x > w + 80 || lp.y < -40 || lp.y > h + 40) continue;
-
-        var la = nodeAlpha(ln);
-        if (la < 0.3 && !isPriority && !isNeighbor) continue;
+        if (isDepthFocus && !isSingleFocus && !isEgoLabel && !isTraceHit && depthLabelsDrawn >= maxDepthLabels) {
+          continue;
+        }
+        if (!isInteractiveFocus && !isSingleFocus && !isEgoLabel && overviewLabelsDrawn >= overviewCap) {
+          continue;
+        }
 
         var rawTitle = ln.title || ln.id;
-        var maxChars = isTraceHit ? 22 : 26;
-        if (rawTitle.length > maxChars) rawTitle = rawTitle.slice(0, maxChars - 1) + "…";
-        var label = isTraceHit ? ("#" + ((matchMeta.rank || 0) + 1) + " " + rawTitle) : rawTitle;
+        var shortTitle = truncateLabel(rawTitle, 22);
+        var label = isTraceHit
+          ? ("#" + ((matchMeta.rank || 0) + 1) + " " + truncateLabel(rawTitle, 19))
+          : shortTitle;
 
-        var rScreen = Math.max(2.2, ln.radius * scaleFactor);
         var tw = ctx.measureText(label).width;
-        var lx = lp.x - tw * 0.5 - 6;
-        var ly = lp.y + rScreen + 4;
+        var lx = lp.sx - tw * 0.5 - 6;
+        var ly = lp.sy + lp.rScreen + 4;
         var lw = tw + 12;
-        var lh = 20;
+        var lh = 19;
 
         var collides = false;
         for (var bx = 0; bx < placedBoxes.length; bx++) {
           var box = placedBoxes[bx];
-          if (lx < box.x + box.w && lx + lw > box.x && ly < box.y + box.h && ly + lh > box.y) {
+          if (
+            lx < box.x + box.w + padX &&
+            lx + lw + padX > box.x &&
+            ly < box.y + box.h + padY &&
+            ly + lh + padY > box.y
+          ) {
             collides = true;
             break;
           }
         }
-        if (collides && !isSingleFocus) continue;
+        if (collides) continue;
 
         placedBoxes.push({ x: lx, y: ly, w: lw, h: lh });
+        labelsDrawn++;
         if (isTraceHit && !isSingleFocus && !isEgoLabel) traceLabelsDrawn++;
+        else if (isDepthFocus && !isSingleFocus && !isEgoLabel) depthLabelsDrawn++;
+        else if (!isInteractiveFocus && !isSingleFocus && !isEgoLabel) overviewLabelsDrawn++;
 
+        var la = nodeFocusAlpha(ln);
+        var fogAlpha = (isPriority || isNeighbor) ? 1 : clamp(lp.fog + 0.25, 0.55, 0.96);
         if (isPriority || isNeighbor) {
           ctx.globalAlpha = 1;
           drawRoundedRect(ctx, lx, ly, lw, lh, 6);
           ctx.fillStyle = isPriority ? c.labelBgPriority : c.labelBg;
           ctx.fill();
-          if (isPriority) {
-            ctx.lineWidth = 1;
-            ctx.strokeStyle = isTraceHit ? hexToRgba(c.cobalt, 0.55) : c.labelBorder;
-            ctx.stroke();
-          }
+          ctx.lineWidth = 1;
+          ctx.strokeStyle = isTraceHit ? hexToRgba(c.cobalt, 0.58) : c.labelBorder;
+          ctx.stroke();
           ctx.fillStyle = c.ink;
         } else {
-          ctx.globalAlpha = clamp(la * 0.9, 0, 0.9);
+          ctx.globalAlpha = clamp(la * fogAlpha, 0, 0.94);
           drawRoundedRect(ctx, lx, ly, lw, lh, 5);
           ctx.fillStyle = c.labelBg;
           ctx.fill();
-          ctx.fillStyle = c.inkMuted;
+          if (c.isLight) {
+            ctx.lineWidth = 0.8;
+            ctx.strokeStyle = c.labelBorder;
+            ctx.stroke();
+          }
+          ctx.fillStyle = c.ink;
         }
-        ctx.fillText(label, lp.x, ly + lh * 0.5 + 0.5);
+        ctx.fillText(label, lp.sx, ly + lh * 0.5 + 0.5);
       }
       ctx.globalAlpha = 1;
     }
+
+    this.lastRenderStats = {
+      projection: this.options.projection,
+      nodesDrawn: nodesDrawn,
+      edgesDrawn: edgesDrawn,
+      ringsDrawn: ringsDrawn,
+      labelsDrawn: labelsDrawn,
+      labelBoxes: placedBoxes
+    };
   };
 
   global.ObservatoryGraph = ObservatoryGraph;
-})(window);
+})(typeof window !== "undefined" ? window : globalThis);

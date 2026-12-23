@@ -29,7 +29,8 @@
     mcpClients: null,
     mcpActiveClient: null,
     selectedNotePath: null,
-    pendingDemote: null
+    pendingDemote: null,
+    activeDepth: null
   };
 
   /* ---- Safe DOM Helpers ---- */
@@ -364,13 +365,54 @@
   }
 
   /* ---- Graph View ---- */
+  function shortTitle(text, maxChars) {
+    var s = String(text || "");
+    var limit = maxChars || 22;
+    return s.length > limit ? s.slice(0, limit - 1) + "…" : s;
+  }
+
+  function syncProjectionUI(mode) {
+    var next = mode === "2d" ? "2d" : "3d";
+    var projBtns = document.querySelectorAll("[data-projection]");
+    for (var i = 0; i < projBtns.length; i++) {
+      projBtns[i].classList.toggle("is-active", projBtns[i].dataset.projection === next);
+    }
+    var hint = $("graph-nav-hint");
+    if (hint) {
+      hint.textContent = next === "3d" ? "Drag: orbit · Shift+drag: pan" : "Drag: pan";
+    }
+  }
+
+  function syncDepthUI(node, depth) {
+    var pill = $("ego-pill");
+    if (!pill) return;
+    var activeKey = (depth === 1 || depth === 2) ? String(depth) : "all";
+    state.activeDepth = (depth === 1 || depth === 2) ? depth : null;
+
+    var depthBtns = document.querySelectorAll("[data-depth]");
+    for (var i = 0; i < depthBtns.length; i++) {
+      depthBtns[i].classList.toggle("is-active", depthBtns[i].dataset.depth === activeKey);
+    }
+
+    if (!node) {
+      pill.hidden = true;
+      return;
+    }
+    pill.hidden = false;
+    $("ego-label").textContent = shortTitle(node.title || node.id || "Selected", 22);
+  }
+
   function initGraph() {
     var canvas = $("graph-canvas");
     if (!canvas || typeof window.ObservatoryGraph !== "function") return;
 
     state.graph = new window.ObservatoryGraph(canvas, {
       onSelectNode: function (node) {
-        if (node && node.id) inspectNote(node.id);
+        if (node && node.id) {
+          var keepDepth = state.graph && state.graph.egoCenterId === node.id ? state.graph.egoHops : null;
+          syncDepthUI(node, keepDepth);
+          inspectNote(node.id);
+        }
       },
       onHoverNode: function (info) {
         showNodeTooltip(info.node, info.x, info.y);
@@ -387,6 +429,13 @@
       onPauseChange: function (paused) {
         $("btn-physics-toggle").textContent = paused ? "Resume physics" : "Pause physics";
       },
+      onProjectionChange: function (mode) {
+        syncProjectionUI(mode);
+      },
+      onAutoOrbitChange: function (enabled) {
+        var box = $("opt-auto-orbit");
+        if (box) box.checked = Boolean(enabled);
+      },
       onZoomChange: function (scale) {
         $("zoom-readout").textContent = Math.round(scale * 100) + "%";
       },
@@ -395,14 +444,14 @@
           s.nodes + " nodes · " + s.wikilinks + " wikilinks · " + s.bridges + " bridges";
       },
       onEgoChange: function (ego) {
-        var pill = $("ego-pill");
         if (!ego.active) {
-          pill.hidden = true;
+          var fallbackNode = (state.selectedNotePath && state.graph && state.graph.nodeById)
+            ? state.graph.nodeById.get(state.selectedNotePath)
+            : null;
+          syncDepthUI(fallbackNode || null, null);
           return;
         }
-        pill.hidden = false;
-        $("ego-label").textContent = (ego.node ? ego.node.title : "Focus") + " (" + ego.hops + "-hop)";
-        $("btn-ego-expand").textContent = ego.hops === 1 ? "2-hop" : "1-hop";
+        syncDepthUI(ego.node, ego.hops);
       }
     });
   }
@@ -1085,7 +1134,14 @@
   function inspectNote(relPath) {
     if (!relPath) return;
     state.selectedNotePath = relPath;
-    if (state.graph) state.graph.selectNode(relPath);
+    if (state.graph) {
+      state.graph.selectNode(relPath);
+      var gn = state.graph.nodeById ? state.graph.nodeById.get(relPath) : null;
+      if (gn) {
+        var keepDepth = state.graph.egoCenterId === relPath ? state.graph.egoHops : null;
+        syncDepthUI(gn, keepDepth);
+      }
+    }
 
     var drawer = $("inspector");
     drawer.hidden = false;
@@ -1372,15 +1428,40 @@
       runGlobalHighlight("");
     });
 
-    // Ego controls
-    $("btn-ego-expand").addEventListener("click", function () {
-      if (state.graph && state.graph.egoCenterId) {
-        state.graph.enterEgo(state.graph.egoCenterId, state.graph.egoHops === 1 ? 2 : 1);
-      }
-    });
+    // Depth Focus controls (1-hop | 2-hop | All)
+    var depthBtns = document.querySelectorAll("[data-depth]");
+    for (var db = 0; db < depthBtns.length; db++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          if (!state.graph) return;
+          var targetId = state.graph.egoCenterId || state.selectedNotePath;
+          if (!targetId) return;
+          var d = btn.dataset.depth;
+          state.graph.setDepthFilter(targetId, d === "all" ? null : Number(d));
+        });
+      })(depthBtns[db]);
+    }
     $("btn-ego-exit").addEventListener("click", function () {
-      if (state.graph) state.graph.exitEgo();
+      if (state.graph) {
+        state.graph.setDepthFilter(null, null);
+        state.graph.selectNode(null);
+      }
+      state.selectedNotePath = null;
+      $("inspector").hidden = true;
+      syncDepthUI(null, null);
     });
+
+    // Graph Projection (2D | 3D)
+    var projBtns = document.querySelectorAll("[data-projection]");
+    for (var pb = 0; pb < projBtns.length; pb++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          var mode = btn.dataset.projection;
+          if (state.graph) state.graph.setProjection(mode);
+          syncProjectionUI(mode);
+        });
+      })(projBtns[pb]);
+    }
 
     // Graph Color By
     var colorBtns = document.querySelectorAll("[data-color-by]");
@@ -1437,6 +1518,17 @@
         }, 260);
       }
     });
+    $("range-layer-depth").addEventListener("input", function (e) {
+      var val = Number(e.target.value);
+      $("val-layer-depth").textContent = String(val);
+      if (state.graph) state.graph.setLayerDepth(val);
+    });
+    $("opt-auto-orbit").addEventListener("change", function (e) {
+      if (state.graph) state.graph.setAutoOrbit(e.target.checked);
+    });
+    $("btn-reset-angle").addEventListener("click", function () {
+      if (state.graph) state.graph.resetCamera();
+    });
 
     // Graph toolbar buttons
     $("btn-physics-toggle").addEventListener("click", function () {
@@ -1486,7 +1578,12 @@
     $("btn-insp-close").addEventListener("click", function () {
       $("inspector").hidden = true;
       state.selectedNotePath = null;
-      if (state.graph) state.graph.selectNode(null);
+      if (state.graph) {
+        state.graph.selectNode(null);
+        if (!state.graph.egoCenterId) syncDepthUI(null, null);
+      } else {
+        syncDepthUI(null, null);
+      }
     });
     $("btn-insp-copy-path").addEventListener("click", function () {
       if (state.selectedNotePath) copyText(state.selectedNotePath, "Path copied");
@@ -1497,7 +1594,7 @@
     $("btn-insp-focus").addEventListener("click", function () {
       if (state.selectedNotePath && state.graph) {
         switchView("graph");
-        state.graph.enterEgo(state.selectedNotePath, 1);
+        state.graph.setDepthFilter(state.selectedNotePath, 1);
       }
     });
 
@@ -1517,9 +1614,18 @@
         if (!$("inspector").hidden) {
           $("inspector").hidden = true;
           state.selectedNotePath = null;
-          if (state.graph) state.graph.selectNode(null);
+          if (state.graph) {
+            state.graph.selectNode(null);
+            if (!state.graph.egoCenterId) syncDepthUI(null, null);
+          } else {
+            syncDepthUI(null, null);
+          }
         } else if (state.graph && state.graph.egoCenterId) {
-          state.graph.exitEgo();
+          state.graph.setDepthFilter(null, null);
+        } else if (!$("ego-pill").hidden) {
+          if (state.graph) state.graph.selectNode(null);
+          state.selectedNotePath = null;
+          syncDepthUI(null, null);
         } else if (!pop.hidden) {
           pop.hidden = true;
           popBtn.setAttribute("aria-expanded", "false");
@@ -1539,7 +1645,13 @@
       } else if (evt.key === "2") {
         switchView("search");
       } else if (evt.key === "3") {
-        switchView("worklogs");
+        if (state.view === "graph" && state.graph) {
+          var nextProj = state.graph.options.projection === "3d" ? "2d" : "3d";
+          state.graph.setProjection(nextProj);
+          syncProjectionUI(nextProj);
+        } else {
+          switchView("worklogs");
+        }
       } else if (evt.key === "4") {
         switchView("health");
       } else if (evt.key === "5") {
@@ -1547,7 +1659,7 @@
       } else if (evt.key.toLowerCase() === "t") {
         toggleTheme();
       } else if (evt.key.toLowerCase() === "f" && state.view === "graph" && state.graph) {
-        state.graph.fitView(true);
+        state.graph.resetCamera();
       } else if (evt.key === " " && state.view === "graph" && state.graph) {
         evt.preventDefault();
         state.graph.togglePaused();
