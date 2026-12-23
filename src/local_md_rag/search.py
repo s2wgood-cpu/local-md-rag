@@ -520,7 +520,7 @@ def search_vault(
                     def _sem_points(s_item: Dict[str, Any], rank_idx: int) -> float:
                         cos_v = float(s_item.get("cos_sim", 0.0))
                         sem_sig = max(0.0, min(1.0, (cos_v - 0.55) / 0.30))
-                        if is_low_coverage or len(fts_results) == 0:
+                        if is_weak_or_zero:
                             rrf_w = 1.0 / (1.0 + 0.35 * rank_idx)
                             return (38.0 * float(s_item["score"]) + 20.0 * sem_sig) * rrf_w
                         rrf_w = 1.0 / (1.0 + 0.45 * rank_idx)

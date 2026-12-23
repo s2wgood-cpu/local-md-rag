@@ -877,6 +877,8 @@ def get_min_cosine(override: Optional[float] = None) -> float:
                 val = DEFAULT_MIN_COSINE
         else:
             val = DEFAULT_MIN_COSINE
+    if not math.isfinite(val):
+        return DEFAULT_MIN_COSINE
     if val < 0.0:
         return 0.0
     if val > 1.0:

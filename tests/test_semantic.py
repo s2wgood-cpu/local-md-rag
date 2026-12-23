@@ -463,6 +463,20 @@ class TestSemanticEngine(unittest.TestCase):
                 conn.close()
             self.assertEqual(m3, "model-v2:e5")
 
+    def test_get_min_cosine_bounds_and_non_finite_guard(self) -> None:
+        self.assertEqual(semantic.get_min_cosine(0.6), 0.6)
+        self.assertEqual(semantic.get_min_cosine(-0.5), 0.0)
+        self.assertEqual(semantic.get_min_cosine(1.5), 1.0)
+        self.assertEqual(semantic.get_min_cosine(float("nan")), semantic.DEFAULT_MIN_COSINE)
+        self.assertEqual(semantic.get_min_cosine(float("inf")), semantic.DEFAULT_MIN_COSINE)
+        self.assertEqual(semantic.get_min_cosine(float("-inf")), semantic.DEFAULT_MIN_COSINE)
+        with mock.patch.dict(os.environ, {"MD_RAG_MIN_COSINE": "nan"}):
+            self.assertEqual(semantic.get_min_cosine(), semantic.DEFAULT_MIN_COSINE)
+        with mock.patch.dict(os.environ, {"MD_RAG_MIN_COSINE": "0.55"}):
+            self.assertEqual(semantic.get_min_cosine(), 0.55)
+        with mock.patch.dict(os.environ, {"MD_RAG_MIN_COSINE": "invalid"}):
+            self.assertEqual(semantic.get_min_cosine(), semantic.DEFAULT_MIN_COSINE)
+
     def test_strict_category_only_no_leaks_all_paths(self) -> None:
         # 1. Fresh DB with 0 embeddings -> MUST return 0 hits across docs/chunks/no-semantic/offline
         empty_res_docs = search.search_vault(
