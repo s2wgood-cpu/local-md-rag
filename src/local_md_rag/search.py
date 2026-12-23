@@ -511,20 +511,44 @@ def _ensure_schema(conn: sqlite3.Connection, db_path: Optional[Path] = None) -> 
         config.secure_db_permissions(db_path)
 
 
-def _walk_vault_markdown(vault_dir: Path) -> Dict[str, Tuple[Path, float, int]]:
+def _connect_readonly(db_path: Path) -> sqlite3.Connection:
+    """Open an existing SQLite DB in cross-platform read-only URI mode."""
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=15.0)
+
+
+def _resolve_private_dirs(
+    vault_dir: Path,
+    private_dirs: Optional[Collection[str]] = None,
+) -> frozenset[str]:
+    base = config.get_private_dirs(vault_dir=vault_dir)
+    if not private_dirs:
+        return base
+    return frozenset(
+        set(base)
+        | {config.norm_nfc(str(p).strip()).strip("/\\") for p in private_dirs if str(p).strip()}
+    )
+
+
+def _walk_vault_markdown(
+    vault_dir: Path,
+    *,
+    private_dirs: Optional[frozenset[str]] = None,
+) -> Dict[str, Tuple[Path, float, int]]:
     """Return {rel_path_nfc: (resolved_path, mtime, size)} honoring hard exclusions."""
     results: Dict[str, Tuple[Path, float, int]] = {}
     if not vault_dir.exists() or not vault_dir.is_dir():
         return results
-    private_dirs = config.get_private_dirs(vault_dir=vault_dir)
+    resolved_private = _resolve_private_dirs(vault_dir, private_dirs)
+    private_folded = {config.norm_nfc(p).casefold() for p in resolved_private}
     root_resolved = vault_dir.resolve()
 
     for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
-        dirnames[:] = [d for d in dirnames if config.norm_nfc(d) not in private_dirs]
+        dirnames[:] = [d for d in dirnames if config.norm_nfc(d).casefold() not in private_folded]
         for fname in filenames:
             if not fname.lower().endswith(".md"):
                 continue
-            if config.norm_nfc(fname) in private_dirs:
+            if config.norm_nfc(fname).casefold() in private_folded:
                 continue
             fpath = Path(dirpath) / fname
             try:
@@ -538,12 +562,12 @@ def _walk_vault_markdown(vault_dir: Path) -> Dict[str, Tuple[Path, float, int]]:
                 continue
 
             parts = [config.norm_nfc(p) for p in rel_obj.parts]
-            if not parts or config.is_excluded_parts(parts, private_dirs=private_dirs):
+            if not parts or config.is_excluded_parts(parts, private_dirs=resolved_private):
                 continue
             # Double-check lexical path parts in case a symlink sits inside an excluded dir
             try:
                 lex_parts = [config.norm_nfc(p) for p in fpath.relative_to(root_resolved).parts]
-                if config.is_excluded_parts(lex_parts, private_dirs=private_dirs):
+                if config.is_excluded_parts(lex_parts, private_dirs=resolved_private):
                     continue
             except ValueError:
                 continue
@@ -600,6 +624,7 @@ def sync_index(
     *,
     force: bool = False,
     auto_sync_ttl: float = DEFAULT_AUTO_SYNC_TTL,
+    private_dirs: Optional[frozenset[str]] = None,
 ) -> Dict[str, Any]:
     """Incrementally sync vault markdown files into SQLite FTS5."""
     t0 = time.perf_counter()
@@ -610,7 +635,7 @@ def sync_index(
     if existed_before:
         config.secure_db_permissions(resolved_db, newly_created=False)
 
-    private_dirs = config.get_private_dirs(vault_dir=resolved_vault)
+    resolved_private = _resolve_private_dirs(resolved_vault, private_dirs)
     conn = sqlite3.connect(str(resolved_db), timeout=15.0)
     try:
         try:
@@ -650,7 +675,7 @@ def sync_index(
                 except ValueError:
                     pass
 
-        disk_files = _walk_vault_markdown(resolved_vault)
+        disk_files = _walk_vault_markdown(resolved_vault, private_dirs=resolved_private)
         try:
             if force:
                 conn.execute("DROP TABLE IF EXISTS notes_fts")
@@ -665,7 +690,7 @@ def sync_index(
 
             to_delete = [rp for rp in existing if rp not in disk_files]
             for rp in list(existing.keys()):
-                if config.is_excluded_parts(rp.split("/"), private_dirs=private_dirs) and rp not in to_delete:
+                if config.is_excluded_parts(rp.split("/"), private_dirs=resolved_private) and rp not in to_delete:
                     to_delete.append(rp)
 
             to_upsert: List[str] = []
@@ -699,7 +724,7 @@ def sync_index(
                     rp
                     for rp in emb_paths
                     if rp not in disk_files
-                    or config.is_excluded_parts(rp.split("/"), private_dirs=private_dirs)
+                    or config.is_excluded_parts(rp.split("/"), private_dirs=resolved_private)
                 ]
                 if emb_prune:
                     for chunk_start in range(0, len(emb_prune), 200):
@@ -1015,12 +1040,14 @@ def _score_and_rank_rows(
     active_only: bool,
     folder_prefix: str,
     allowed_paths: Optional[Set[str]],
+    private_dirs: Optional[frozenset[str]] = None,
 ) -> List[Dict[str, Any]]:
     groups = plan["groups"]
     if not groups:
         return []
 
-    private_dirs = config.get_private_dirs(vault_dir=vault_dir)
+    resolved_private = _resolve_private_dirs(vault_dir, private_dirs)
+    root_resolved = vault_dir.resolve()
     where_extra: List[str] = []
     params_extra: List[Any] = []
     if active_only:
@@ -1067,7 +1094,7 @@ def _score_and_rank_rows(
             return
         for row in rows:
             rp = row["rel_path"]
-            if config.is_excluded_parts(rp.split("/"), private_dirs=private_dirs):
+            if config.is_excluded_parts(rp.split("/"), private_dirs=resolved_private):
                 continue
             if allowed_paths is not None and rp not in allowed_paths:
                 continue
@@ -1166,12 +1193,17 @@ def _score_and_rank_rows(
     top_pool = scored[: max(limit * 3, 24)]
     adj_phrases = plan.get("adj_phrases") or []
     for item in top_pool:
-        fpath = vault_dir / item["rel_path"]
+        fpath = sem._safe_resolve_vault_file(
+            root_resolved,
+            item["rel_path"],
+            private_dirs=resolved_private,
+        )
         raw_text = ""
-        try:
-            raw_text = fpath.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            pass
+        if fpath is not None:
+            try:
+                raw_text = fpath.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
         if raw_text:
             body_low = config.norm_nfc(raw_text).lower()
             if q_low and not item["_had_phrase_in_meta"] and q_low in body_low:
@@ -1570,11 +1602,14 @@ def search_vault(
     category_only: bool = False,
     embed_timeout_ms: Optional[int] = None,
     embed_urls: Optional[Sequence[str]] = None,
+    private_dirs: Optional[frozenset[str]] = None,
+    read_only: bool = False,
 ) -> Dict[str, Any]:
     """Search vault markdown using bilingual FTS5 + optional hybrid vector rescue/chunks."""
     t0 = time.perf_counter()
     resolved_vault = config.resolve_vault_dir(vault_dir)
     resolved_db = config.resolve_db_path(resolved_vault, db_path)
+    resolved_private = _resolve_private_dirs(resolved_vault, private_dirs)
     safe_limit = max(1, min(100, int(limit or 8)))
     folder_clean = config.norm_nfc((folder or "").strip().strip("/\\").replace("\\", "/"))
     resolved_cat = sem.resolve_category(category) if category else None
@@ -1586,11 +1621,29 @@ def search_vault(
         else None
     )
 
-    sync_info = sync_index(resolved_vault, resolved_db, force=False, auto_sync_ttl=auto_sync_ttl)
+    if read_only:
+        sync_info: Dict[str, Any] = {
+            "skipped": True,
+            "readonly": True,
+            "total": 0,
+            "added": 0,
+            "updated": 0,
+            "deleted": 0,
+            "elapsed_ms": 0.0,
+        }
+    else:
+        sync_info = sync_index(
+            resolved_vault,
+            resolved_db,
+            force=False,
+            auto_sync_ttl=auto_sync_ttl,
+            private_dirs=resolved_private,
+        )
+
     plan = _build_query_plan(query)
     if not plan["groups"]:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if str(query or "").strip() and not config.is_query_log_disabled(log_query):
+        if not read_only and str(query or "").strip() and not config.is_query_log_disabled(log_query):
             record_query_log(
                 resolved_db,
                 source=source,
@@ -1613,7 +1666,31 @@ def search_vault(
             "results": [],
         }
 
-    conn = sqlite3.connect(str(resolved_db), timeout=15.0)
+    if read_only and not resolved_db.exists():
+        return {
+            "ok": True,
+            "query": query,
+            "count": 0,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "sync": sync_info,
+            "mode": "chunks" if chunks else "docs",
+            "semantic_status": "disabled" if not semantic_allowed else "no_index",
+            "results": [],
+        }
+
+    try:
+        conn = _connect_readonly(resolved_db) if read_only else sqlite3.connect(str(resolved_db), timeout=15.0)
+    except sqlite3.DatabaseError:
+        return {
+            "ok": True,
+            "query": query,
+            "count": 0,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "sync": sync_info,
+            "mode": "chunks" if chunks else "docs",
+            "semantic_status": "disabled" if not semantic_allowed else "no_index",
+            "results": [],
+        }
     conn.row_factory = sqlite3.Row
     mode = "chunks" if chunks else "docs"
     semantic_status = "disabled" if not semantic_allowed else "skipped_fts_strong"
@@ -1621,6 +1698,25 @@ def search_vault(
     results: List[Dict[str, Any]] = []
 
     try:
+        if read_only:
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "notes_meta" not in tables or "notes_fts" not in tables:
+                return {
+                    "ok": True,
+                    "query": query,
+                    "count": 0,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "sync": sync_info,
+                    "mode": mode,
+                    "semantic_status": "disabled" if not semantic_allowed else "no_index",
+                    "results": [],
+                }
+            row_cnt = conn.execute("SELECT COUNT(*) FROM notes_meta").fetchone()
+            sync_info["total"] = int(row_cnt[0]) if row_cnt else 0
+
         effective_allowed: Optional[Set[str]] = allowed_set
         cat_empty = False
         if category_only and resolved_cat:
@@ -1644,6 +1740,7 @@ def search_vault(
                 active_only=active_only,
                 folder_prefix=folder_clean,
                 allowed_paths=effective_allowed,
+                private_dirs=resolved_private,
             )
 
         has_sem = (not cat_empty) and (sem.has_chunk_embeddings(conn) if semantic_allowed else False)
@@ -1665,7 +1762,7 @@ def search_vault(
                     vault_dir=resolved_vault,
                 )
                 if q_vec is not None:
-                    if log_query and not config.is_query_log_disabled(log_query):
+                    if not read_only and log_query and not config.is_query_log_disabled(log_query):
                         _persist_preferred_embed_url(conn, url_or_err)
                     sem_chunks = sem.search_semantic_chunks(
                         conn,
@@ -1678,6 +1775,7 @@ def search_vault(
                         category=resolved_cat,
                         category_only=category_only,
                         vault_dir=resolved_vault,
+                        private_dirs=resolved_private,
                     )
                     for ch in sem_chunks:
                         rp = str(ch["rel_path"])
@@ -1733,6 +1831,7 @@ def search_vault(
                         fts_results,
                         plan["highlight_terms"],
                         limit=max(safe_limit * 6, 48),
+                        private_dirs=resolved_private,
                     )
                     fb_chunks: List[Dict[str, Any]] = []
                     for ch in raw_fb:
@@ -1755,6 +1854,7 @@ def search_vault(
                         fts_results,
                         plan["highlight_terms"],
                         limit=safe_limit,
+                        private_dirs=resolved_private,
                     )
                     for ch in fb_chunks:
                         ch["line_range"] = f"L{ch['line_start']}-L{ch['line_end']}"
@@ -1797,7 +1897,7 @@ def search_vault(
                     semantic_fallback = url_or_err
                     results = fts_results[:safe_limit]
                 else:
-                    if log_query and not config.is_query_log_disabled(log_query):
+                    if not read_only and log_query and not config.is_query_log_disabled(log_query):
                         _persist_preferred_embed_url(conn, url_or_err)
                     sem_chunks = sem.search_semantic_chunks(
                         conn,
@@ -1810,6 +1910,7 @@ def search_vault(
                         category=resolved_cat,
                         category_only=category_only,
                         vault_dir=resolved_vault,
+                        private_dirs=resolved_private,
                     )
                     best_by_path: Dict[str, Dict[str, Any]] = {}
                     for ch in sem_chunks:
@@ -1925,7 +2026,7 @@ def search_vault(
     results = _strip_internal_fields(results)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    if not config.is_query_log_disabled(log_query):
+    if not read_only and not config.is_query_log_disabled(log_query):
         top1_path = str(results[0]["rel_path"]) if results else ""
         top1_score = float(results[0]["score"]) if results else 0.0
         record_query_log(
@@ -1961,11 +2062,13 @@ def get_index_stats(
     db_path: Optional[Path] = None,
     *,
     vault_dir: Optional[Path] = None,
+    private_dirs: Optional[frozenset[str]] = None,
+    read_only: bool = False,
 ) -> Dict[str, Any]:
     """Return index statistics including note counts, chunk counts, and private exclusion check."""
     resolved_vault = config.resolve_vault_dir(vault_dir)
     resolved_db = config.resolve_db_path(resolved_vault, db_path)
-    private_dirs = config.get_private_dirs(vault_dir=resolved_vault)
+    resolved_private = _resolve_private_dirs(resolved_vault, private_dirs)
 
     if not resolved_db.exists():
         return {
@@ -1981,34 +2084,68 @@ def get_index_stats(
             "last_embed_sync_ts": 0.0,
         }
 
-    config.secure_db_permissions(resolved_db, newly_created=False)
-    conn = sqlite3.connect(str(resolved_db), timeout=15.0)
-    try:
-        try:
-            _ensure_schema(conn, db_path=resolved_db)
-        except sqlite3.OperationalError:
-            pass
-        all_paths = [str(r[0]) for r in conn.execute("SELECT rel_path FROM notes_meta")]
-        total = len(all_paths)
-        secret_cnt = sum(
-            1 for rp in all_paths if config.is_excluded_parts(rp.split("/"), private_dirs=private_dirs)
-        )
-        tiers = {
-            str(row[0]): int(row[1])
-            for row in conn.execute(
-                "SELECT tier, COUNT(*) FROM notes_meta GROUP BY tier ORDER BY COUNT(*) DESC"
-            )
-        }
-        row_ts = conn.execute("SELECT value FROM meta_info WHERE key = 'last_sync_ts'").fetchone()
-        last_sync = float(row_ts[0]) if row_ts else 0.0
+    total = 0
+    tiers: Dict[str, int] = {}
+    secret_cnt = 0
+    last_sync = 0.0
+    total_chunks = 0
+    embedded_notes = 0
+    embed_categories: Dict[str, int] = {}
+    semantic_model = ""
+    last_embed_sync_ts = 0.0
 
-        total_chunks = 0
-        embedded_notes = 0
-        embed_categories: Dict[str, int] = {}
-        has_chunks_tbl = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_embeddings'"
-        ).fetchone()
-        if has_chunks_tbl:
+    if not read_only:
+        config.secure_db_permissions(resolved_db, newly_created=False)
+
+    try:
+        conn = _connect_readonly(resolved_db) if read_only else sqlite3.connect(str(resolved_db), timeout=15.0)
+    except sqlite3.DatabaseError:
+        return {
+            "exists": True,
+            "db_path": str(resolved_db),
+            "db_bytes": resolved_db.stat().st_size,
+            "total_notes": 0,
+            "tiers": {},
+            "secret_vault_count": 0,
+            "last_sync_ts": 0.0,
+            "total_chunks": 0,
+            "embedded_notes": 0,
+            "embed_categories": {},
+            "semantic_model": "",
+            "last_embed_sync_ts": 0.0,
+        }
+
+    try:
+        if not read_only:
+            try:
+                _ensure_schema(conn, db_path=resolved_db)
+            except sqlite3.OperationalError:
+                pass
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "notes_meta" in tables:
+            all_paths = [str(r[0]) for r in conn.execute("SELECT rel_path FROM notes_meta")]
+            total = len(all_paths)
+            secret_cnt = sum(
+                1 for rp in all_paths if config.is_excluded_parts(rp.split("/"), private_dirs=resolved_private)
+            )
+            tiers = {
+                str(row[0]): int(row[1])
+                for row in conn.execute(
+                    "SELECT tier, COUNT(*) FROM notes_meta GROUP BY tier ORDER BY COUNT(*) DESC"
+                )
+            }
+        if "meta_info" in tables:
+            row_ts = conn.execute("SELECT value FROM meta_info WHERE key = 'last_sync_ts'").fetchone()
+            last_sync = float(row_ts[0]) if row_ts and row_ts[0] else 0.0
+            row_model = conn.execute("SELECT value FROM meta_info WHERE key = 'semantic_model'").fetchone()
+            semantic_model = str(row_model[0]) if row_model and row_model[0] else ""
+            row_emb_ts = conn.execute("SELECT value FROM meta_info WHERE key = 'last_embed_sync_ts'").fetchone()
+            last_embed_sync_ts = float(row_emb_ts[0]) if row_emb_ts and row_emb_ts[0] else 0.0
+
+        if "chunk_embeddings" in tables:
             total_chunks = int(conn.execute("SELECT COUNT(*) FROM chunk_embeddings").fetchone()[0])
             embedded_notes = int(
                 conn.execute("SELECT COUNT(DISTINCT rel_path) FROM chunk_embeddings").fetchone()[0]
@@ -2025,10 +2162,8 @@ def get_index_stats(
                     """
                 )
             }
-        row_model = conn.execute("SELECT value FROM meta_info WHERE key = 'semantic_model'").fetchone()
-        semantic_model = str(row_model[0]) if row_model and row_model[0] else ""
-        row_emb_ts = conn.execute("SELECT value FROM meta_info WHERE key = 'last_embed_sync_ts'").fetchone()
-        last_embed_sync_ts = float(row_emb_ts[0]) if row_emb_ts and row_emb_ts[0] else 0.0
+    except sqlite3.DatabaseError:
+        pass
     finally:
         conn.close()
 

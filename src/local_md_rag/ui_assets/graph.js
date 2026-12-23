@@ -362,6 +362,7 @@
 
     if (this.canvas && typeof this.canvas.addEventListener === "function") {
       this.canvas.addEventListener("pointerdown", this._onPointerDown);
+      this.canvas.addEventListener("pointercancel", this._onPointerUp);
       this.canvas.addEventListener("pointerleave", this._onPointerLeave);
       this.canvas.addEventListener("wheel", this._onWheel, { passive: false });
       this.canvas.addEventListener("contextmenu", this._onContextMenu);
@@ -369,6 +370,7 @@
     if (typeof global.addEventListener === "function") {
       global.addEventListener("pointermove", this._onPointerMove);
       global.addEventListener("pointerup", this._onPointerUp);
+      global.addEventListener("pointercancel", this._onPointerUp);
       global.addEventListener("resize", this._onResize);
     }
 
@@ -390,6 +392,7 @@
     }
     if (this.canvas && typeof this.canvas.removeEventListener === "function") {
       this.canvas.removeEventListener("pointerdown", this._onPointerDown);
+      this.canvas.removeEventListener("pointercancel", this._onPointerUp);
       this.canvas.removeEventListener("pointerleave", this._onPointerLeave);
       this.canvas.removeEventListener("wheel", this._onWheel);
       this.canvas.removeEventListener("contextmenu", this._onContextMenu);
@@ -397,6 +400,7 @@
     if (typeof global.removeEventListener === "function") {
       global.removeEventListener("pointermove", this._onPointerMove);
       global.removeEventListener("pointerup", this._onPointerUp);
+      global.removeEventListener("pointercancel", this._onPointerUp);
       global.removeEventListener("resize", this._onResize);
     }
     if (this._ro) this._ro.disconnect();
@@ -706,10 +710,10 @@
         var ry2 = py * cosP - rz1 * sinP;
         var rz2 = py * sinP + rz1 * cosP;
         var relZ3 = (focal + rz2) - zOffEff;
+        relZ = b >= 0.9999 ? relZ3 : (focal + (relZ3 - focal) * b);
 
-        if (relZ3 <= NEAR_PLANE) {
+        if (relZ <= NEAR_PLANE) {
           behindCamera = true;
-          relZ = relZ3;
           var pClip = focal / NEAR_PLANE;
           persp = b >= 0.9999 ? pClip : (1 + (pClip - 1) * b);
           x1 = b >= 0.9999 ? rx1 : (px + (rx1 - px) * b);
@@ -719,7 +723,7 @@
           sy = hh + panY + y2 * persp * scale;
           nearFade = 0;
         } else {
-          var persp3 = focal / relZ3;
+          var persp3 = focal / relZ;
           var sx3 = hw + panX + rx1 * persp3 * scale;
           var sy3 = hh + panY + ry2 * persp3 * scale;
 
@@ -730,7 +734,6 @@
             z2 = rz2;
             x1 = rx1;
             y2 = ry2;
-            relZ = relZ3;
           } else {
             sx = sx2 + (sx3 - sx2) * b;
             sy = sy2 + (sy3 - sy2) * b;
@@ -738,7 +741,6 @@
             z2 = rz2 * b;
             x1 = px + (rx1 - px) * b;
             y2 = pz + (ry2 - pz) * b;
-            relZ = focal + (relZ3 - focal) * b;
           }
 
           if (relZ < NEAR_FADE_END) {
@@ -1134,6 +1136,7 @@
   ObservatoryGraph.prototype.setProjection = function (mode) {
     var next = String(mode || "").toLowerCase() === "2d" ? "2d" : "3d";
     var targetBlend = next === "3d" ? 1 : 0;
+    var shouldResetZ = next === "2d" && Math.abs(this.cam.zOffset || 0) > 0.5;
     this.options.projection = next;
     this.orbitVel.yaw = 0;
     this.orbitVel.pitch = 0;
@@ -1142,15 +1145,25 @@
     if (this.reducedMotion) {
       this.projBlend = targetBlend;
       this.projAnim = null;
+      if (shouldResetZ) {
+        this.cam.zOffset = 0;
+        this._emitDepth();
+      }
       this._emitProjectionState();
       this.fitView(false);
       this.render();
       return;
     }
 
+    if (shouldResetZ && this.camAnim) {
+      this.camAnim = null;
+    }
     this.projAnim = {
       startBlend: this.projBlend,
       targetBlend: targetBlend,
+      animateZ: shouldResetZ,
+      startZOffset: this.cam.zOffset || 0,
+      targetZOffset: 0,
       start: nowMs(),
       duration: 320
     };
@@ -1741,8 +1754,19 @@
       var pp = clamp((now - this.projAnim.start) / this.projAnim.duration, 0, 1);
       var pe = 1 - Math.pow(1 - pp, 3);
       this.projBlend = this.projAnim.startBlend + (this.projAnim.targetBlend - this.projAnim.startBlend) * pe;
-      if (pp >= 1) this.projAnim = null;
-      else keepGoing = true;
+      if (this.projAnim.animateZ) {
+        this.cam.zOffset = this.projAnim.startZOffset + (this.projAnim.targetZOffset - this.projAnim.startZOffset) * pe;
+        this._emitDepth();
+      }
+      if (pp >= 1) {
+        if (this.projAnim.animateZ) {
+          this.cam.zOffset = this.projAnim.targetZOffset;
+          this._emitDepth();
+        }
+        this.projAnim = null;
+      } else {
+        keepGoing = true;
+      }
     }
 
     if (this.camAnim) {
@@ -2014,6 +2038,7 @@
 
   ObservatoryGraph.prototype._handlePointerUp = function (evt) {
     if (!this.pointer.down || evt.pointerId !== this.pointer.id) return;
+    var cancelled = evt.type === "pointercancel";
     var dragged = this.pointer.dragged;
     var node = this.pointer.node;
     var mode = this.pointer.mode;
@@ -2033,7 +2058,7 @@
       this._ensureLoop();
     }
 
-    if (!dragged && node) {
+    if (!cancelled && !dragged && node) {
       var now = nowMs();
       if (this.lastClickNodeId === node.id && (now - this.lastClickTime) < 340) {
         this.lastClickTime = 0;

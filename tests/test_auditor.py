@@ -118,5 +118,50 @@ class TestAuditor(unittest.TestCase):
         self.assertEqual(report["total_files"], 1)
 
 
+    def test_private_dirs_arg_casefold_symlink_dedup_and_code_fence_timestamps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            case_vault = Path(tmpdir) / "vault"
+            (case_vault / "work-logs" / "projects").mkdir(parents=True)
+            (case_vault / "knowledge").mkdir(parents=True)
+
+            (case_vault / "work-logs" / "00_INDEX.md").write_text(
+                "# Index\n\n- [[knowledge/GoodNote]]\n- [[work-logs/projects/fenced]]\n",
+                encoding="utf-8",
+            )
+            good = case_vault / "knowledge" / "goodnote.md"
+            good.write_text("# Good Note\n\nLinked case-insensitively.\n", encoding="utf-8")
+            try:
+                (case_vault / "knowledge" / "dup_link.md").symlink_to(good)
+            except OSError:
+                pass
+
+            # Uppercase Private-Vault must be excluded
+            upper_priv = case_vault / "Private-Vault"
+            upper_priv.mkdir()
+            (upper_priv / "secret.md").write_text("# Secret\n\n[[missing-priv]]\n", encoding="utf-8")
+
+            # Extra private_dirs arg
+            extra_priv = case_vault / "extra_secret"
+            extra_priv.mkdir()
+            (extra_priv / "hidden.md").write_text("# Hidden\n\n[[missing-extra]]\n", encoding="utf-8")
+
+            # Out-of-order timestamps inside fenced code block must NOT warn
+            (case_vault / "work-logs" / "projects" / "fenced.md").write_text(
+                "# Fenced\n\n<!-- LOG_TOP -->\n\n"
+                "### 2026-12-20 10:00 - Valid Entry\n"
+                "```md\n"
+                "### 2025-01-01 09:00 - Example Old\n"
+                "### 2026-01-01 09:00 - Example Newer\n"
+                "```\n",
+                encoding="utf-8",
+            )
+
+            report = auditor.audit_vault(case_vault, private_dirs=frozenset({"extra_secret"}))
+            self.assertTrue(report["is_healthy"], f"Unexpected issues: {report}")
+            self.assertEqual(report["total_files"], 3)
+            self.assertEqual(report["broken_links"], [])
+            self.assertEqual(report["worklog_order_warnings"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

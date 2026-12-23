@@ -11,7 +11,6 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
-from urllib.parse import quote
 
 from . import auditor, config, search, semantic
 
@@ -107,11 +106,8 @@ def _resolve_target(
 
 def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
     resolved = db_path.resolve()
-    uri = f"file:{quote(str(resolved), safe='/')}?mode=ro"
-    try:
-        return sqlite3.connect(uri, uri=True, timeout=5.0)
-    except sqlite3.OperationalError:
-        return sqlite3.connect(str(resolved), timeout=5.0)
+    uri = resolved.as_uri() + "?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=5.0)
 
 
 def _compute_semantic_bridges_numpy(
@@ -274,7 +270,10 @@ def _enrich_from_db(
     if not db_path.exists() or not visible_ids:
         return tiers, chunk_counts, top_categories, semantic_edges
 
-    conn = _open_sqlite_readonly(db_path)
+    try:
+        conn = _open_sqlite_readonly(db_path)
+    except sqlite3.DatabaseError:
+        return tiers, chunk_counts, top_categories, semantic_edges
     try:
         tables = {
             str(r[0])
@@ -316,7 +315,7 @@ def _enrich_from_db(
                 dim_counts[dim] += 1
 
                 if np is not None:
-                    arr = np.frombuffer(blob, dtype=np.float16).astype(np.float32)
+                    arr = np.frombuffer(blob, dtype="<f2").astype(np.float32)
                     if rp in vec_sums_np:
                         vec_sums_np[rp] += arr
                     else:
@@ -372,7 +371,7 @@ def _enrich_from_db(
                         top_categories=top_categories,
                         node_degrees=node_degrees,
                     )
-    except sqlite3.OperationalError:
+    except sqlite3.DatabaseError:
         pass
     finally:
         conn.close()

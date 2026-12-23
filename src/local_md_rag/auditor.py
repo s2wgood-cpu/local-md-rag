@@ -67,14 +67,16 @@ def _is_archive_parts(parts: Sequence[str]) -> bool:
 
 
 def _walk_non_private_markdown(root_resolved: Path, private_dirs: frozenset[str]) -> List[Path]:
-    """Walk vault markdown strictly excluding private directories (lexical & symlink)."""
+    """Walk vault markdown strictly excluding private directories (case-insensitive, lexical & symlink)."""
     files: List[Path] = []
+    seen_resolved: Set[Path] = set()
+    private_folded = {config.norm_nfc(p).casefold() for p in private_dirs}
     for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
-        dirnames[:] = [d for d in dirnames if config.norm_nfc(d) not in private_dirs]
+        dirnames[:] = [d for d in dirnames if config.norm_nfc(d).casefold() not in private_folded]
         for fname in filenames:
             if not fname.lower().endswith(".md"):
                 continue
-            if config.norm_nfc(fname) in private_dirs:
+            if config.norm_nfc(fname).casefold() in private_folded:
                 continue
             fpath = Path(dirpath) / fname
             try:
@@ -93,7 +95,8 @@ def _walk_non_private_markdown(root_resolved: Path, private_dirs: frozenset[str]
                 continue
             if config.is_excluded_parts(lex_parts, private_dirs=private_dirs):
                 continue
-            if resolved.is_file():
+            if resolved.is_file() and resolved not in seen_resolved:
+                seen_resolved.add(resolved)
                 files.append(resolved)
     return sorted(files)
 
@@ -124,6 +127,7 @@ def audit_vault(
     vault_dir: Optional[Path] = None,
     *,
     worklog_dir: Optional[Path] = None,
+    private_dirs: Optional[frozenset[str]] = None,
     oversized_bytes: int = DEFAULT_OVERSIZED_MASTER_BYTES,
     max_active_entries: int = DEFAULT_WORKLOG_ROTATE_ENTRIES,
     max_active_bytes: int = DEFAULT_WORKLOG_ROTATE_BYTES,
@@ -138,10 +142,16 @@ def audit_vault(
         }
 
     root_resolved = resolved_vault.resolve()
-    private_dirs = config.get_private_dirs(vault_dir=root_resolved)
+    base_private = config.get_private_dirs(vault_dir=root_resolved)
+    if private_dirs:
+        resolved_private = frozenset(
+            set(base_private) | {config.norm_nfc(p) for p in private_dirs if str(p).strip()}
+        )
+    else:
+        resolved_private = base_private
     wl_root, proj_dir, _ = config.resolve_worklog_subdirs(root_resolved, worklog_dir)
 
-    all_md_files = _walk_non_private_markdown(root_resolved, private_dirs)
+    all_md_files = _walk_non_private_markdown(root_resolved, resolved_private)
     active_files = [
         p
         for p in all_md_files
@@ -155,14 +165,14 @@ def audit_vault(
 
     for p in all_md_files:
         rel_str = str(p.relative_to(root_resolved)).replace("\\", "/")
-        rel_key = normalize_note_key(rel_str)
+        rel_key = normalize_note_key(rel_str).casefold()
         all_existing_rel.add(rel_key)
-        all_existing_stems.add(normalize_note_key(p.stem))
+        all_existing_stems.add(normalize_note_key(p.stem).casefold())
 
     for ap in active_files:
         rel_str = str(ap.relative_to(root_resolved)).replace("\\", "/")
-        rel_map[normalize_note_key(rel_str)] = ap
-        stem_map[normalize_note_key(ap.stem)].append(ap)
+        rel_map[normalize_note_key(rel_str).casefold()] = ap
+        stem_map[normalize_note_key(ap.stem).casefold()].append(ap)
 
     incoming_links: Dict[Path, Set[Path]] = {p: set() for p in active_files}
     outgoing_links: Dict[Path, Set[Path]] = {p: set() for p in active_files}
@@ -185,7 +195,7 @@ def audit_vault(
                 continue
             if raw_target.lower().endswith(MEDIA_EXTS):
                 continue
-            tkey = normalize_note_key(raw_target)
+            tkey = normalize_note_key(raw_target).casefold()
             if not tkey:
                 continue
 
@@ -194,7 +204,7 @@ def audit_vault(
             if tkey in rel_map:
                 target_resolved_list = [rel_map[tkey]]
             else:
-                base_key = normalize_note_key(raw_target.rsplit("/", 1)[-1])
+                base_key = normalize_note_key(raw_target.rsplit("/", 1)[-1]).casefold()
                 target_resolved_list = stem_map.get(base_key, [])
 
             for tp in target_resolved_list:
@@ -250,12 +260,13 @@ def audit_vault(
             issues: List[str] = []
             log_top_m = re.search(r"^<!-- LOG_TOP -->[ \t]*$", ptxt, re.MULTILINE)
             tail_txt = ptxt[log_top_m.end() :] if log_top_m else ptxt
-            entry_cnt = len(re.findall(r"^### ", tail_txt, re.MULTILINE))
+            tail_no_fence = FENCED_CODE_RE.sub("", tail_txt)
+            entry_cnt = len(re.findall(r"^### ", tail_no_fence, re.MULTILINE))
             if entry_cnt > max_active_entries:
                 issues.append(f"exceeds {max_active_entries} active entries ({entry_cnt})")
             if st_size > max_active_bytes and entry_cnt > 1:
                 issues.append(f"exceeds {max_active_bytes // 1024}KB ({st_size / 1024:.1f}KB)")
-            stamps = TS_RE.findall(tail_txt)
+            stamps = TS_RE.findall(tail_no_fence)
             for a, b in zip(stamps, stamps[1:]):
                 if _is_out_of_order(a, b):
                     issues.append(f"out of newest-first order ({a} < {b})")

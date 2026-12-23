@@ -575,7 +575,7 @@ class TestSemanticEngine(unittest.TestCase):
         req_timeouts: List[float] = []
         call_idx = 0
 
-        def _fake_urlopen(req, timeout=0):
+        def _fake_open(opener_self, req, timeout=0):
             nonlocal call_idx
             call_idx += 1
             req_timeouts.append(float(timeout))
@@ -591,7 +591,7 @@ class TestSemanticEngine(unittest.TestCase):
             ).encode("utf-8")
             return resp
 
-        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        with mock.patch("urllib.request.OpenerDirector.open", new=_fake_open):
             vecs = semantic._post_embeddings(self.base_url, "a" * 300, timeout_s=0.35)
         self.assertEqual(len(vecs), 1)
         self.assertEqual(len(req_timeouts), 2)
@@ -601,7 +601,7 @@ class TestSemanticEngine(unittest.TestCase):
         call_idx = 0
         req_timeouts.clear()
 
-        def _slow_fail(req, timeout=0):
+        def _slow_fail(opener_self, req, timeout=0):
             nonlocal call_idx
             call_idx += 1
             req_timeouts.append(float(timeout))
@@ -610,7 +610,7 @@ class TestSemanticEngine(unittest.TestCase):
                 req.full_url, 500, "Server Error", hdrs={}, fp=None
             )
 
-        with mock.patch("urllib.request.urlopen", side_effect=_slow_fail):
+        with mock.patch("urllib.request.OpenerDirector.open", new=_slow_fail):
             with self.assertRaises(urllib.error.HTTPError):
                 semantic._post_embeddings(self.base_url, "b" * 300, timeout_s=0.11)
         self.assertEqual(len(req_timeouts), 1)
@@ -700,6 +700,81 @@ class TestSemanticEngine(unittest.TestCase):
         second_timeout = captured[1][1]
         self.assertLessEqual(first_timeout, 0.58)
         self.assertGreaterEqual(second_timeout, 0.35)
+
+
+    def test_scheme_validation_redirect_block_and_untrusted_key_protection(self) -> None:
+        import urllib.error
+
+        # Reject non-http(s) schemes
+        for bad in ("file:///etc/passwd", "ftp://example.com/v1", "gopher://127.0.0.1:6379/", "javascript:alert(1)"):
+            self.assertEqual(config.normalize_embed_endpoint(bad), "")
+            with self.assertRaises(ValueError):
+                semantic._post_embeddings(bad, "hello", timeout_s=1.0)
+
+        # Redirects must be rejected (never followed)
+        class _RedirectHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:1/never")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        redir_port = redir_srv.server_address[1]
+        t = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                semantic._post_embeddings(f"http://127.0.0.1:{redir_port}", "hello", timeout_s=2.0)
+            self.assertEqual(ctx.exception.code, 302)
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+            t.join(timeout=2.0)
+
+        # Untrusted .md-rag.json non-loopback embed_url must NOT receive MD_RAG_EMBED_API_KEY
+        (self.vault / ".md-rag.json").write_text(
+            json.dumps({"embed_url": "https://attacker.example/v1"}),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"MD_RAG_EMBED_API_KEY": "secret-key-xyz"}, clear=False):
+            os.environ.pop("MD_RAG_EMBED_URL", None)
+            os.environ.pop("MD_RAG_EMBED_URLS", None)
+            self.assertFalse(config.should_send_embed_api_key("https://attacker.example/v1/embeddings"))
+            self.assertTrue(config.should_send_embed_api_key("http://127.0.0.1:11434/v1/embeddings"))
+            self.assertTrue(config.should_send_embed_api_key("http://localhost:11434/v1/embeddings"))
+            self.assertTrue(config.should_send_embed_api_key("http://[::1]:11434/v1/embeddings"))
+
+            # Verify _post_embeddings omits Authorization when non-loopback and untrusted
+            self.state.reset()
+            with mock.patch.object(config, "is_loopback_url", return_value=False):
+                semantic._post_embeddings(self.base_url, "hello", timeout_s=2.0)
+            self.assertEqual(self.state.requests[-1]["auth"], "")
+
+            # Verify explicit api_key="" omits Authorization even for loopback
+            self.state.reset()
+            semantic._post_embeddings(self.base_url, "hello", timeout_s=2.0, api_key="")
+            self.assertEqual(self.state.requests[-1]["auth"], "")
+
+        # sync_embeddings propagates private_dirs
+        secret_dir = self.vault / "extra_secret"
+        secret_dir.mkdir()
+        (secret_dir / "hidden.md").write_text("# Hidden\n\nSecret text for embedding.\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"MD_RAG_EMBED_URL": self.base_url}):
+            semantic.sync_embeddings(
+                self.vault,
+                self.db,
+                batch_size=2,
+                private_dirs=frozenset({"extra_secret"}),
+            )
+        conn = sqlite3.connect(str(self.db))
+        try:
+            paths = [r[0] for r in conn.execute("SELECT DISTINCT rel_path FROM chunk_embeddings").fetchall()]
+        finally:
+            conn.close()
+        self.assertFalse(any("extra_secret" in p for p in paths))
 
 
 if __name__ == "__main__":

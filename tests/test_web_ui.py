@@ -4,23 +4,30 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import sqlite3
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
 from urllib.parse import quote
 
-from local_md_rag import search, web_ui
+from local_md_rag import config, search, web_ui
 
 
 class _MockEmbedHandler(BaseHTTPRequestHandler):
+    captured_auth: List[str] = []
+    request_count: int = 0
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
     def do_POST(self) -> None:  # noqa: N802
+        type(self).request_count += 1
+        type(self).captured_auth.append(self.headers.get("Authorization", ""))
         length = int(self.headers.get("Content-Length", "0"))
         _ = self.rfile.read(length)
         payload = {
@@ -245,10 +252,19 @@ class TestWebUI(unittest.TestCase):
         # /api/mcp-config
         st, _, mcp = self._get_json("/api/mcp-config")
         self.assertEqual(st, 200)
+        self.assertIn("clients", mcp)
         for client in ("claude_desktop", "cursor", "windsurf", "claude_code", "antigravity"):
             self.assertIn(client, mcp)
             args = mcp[client]["mcpServers"]["local-md-rag"]["args"]
             self.assertIn(str(self.vault.resolve()), args)
+            self.assertIn(client, mcp["clients"])
+            client_info = mcp["clients"][client]
+            self.assertTrue(client_info["label"])
+            self.assertTrue(client_info["config_path_hint"])
+            self.assertEqual(
+                client_info["json"]["mcpServers"]["local-md-rag"]["args"],
+                args,
+            )
 
     def test_security_and_csrf_guards(self) -> None:
         # Private & traversal note access -> 403
@@ -353,6 +369,8 @@ class TestWebUI(unittest.TestCase):
             t.join(timeout=2.0)
 
     def test_embed_endpoint_probe(self) -> None:
+        _MockEmbedHandler.captured_auth = []
+        _MockEmbedHandler.request_count = 0
         mock_srv = HTTPServer(("127.0.0.1", 0), _MockEmbedHandler)
         mock_port = mock_srv.server_address[1]
         t = threading.Thread(target=mock_srv.serve_forever, daemon=True)
@@ -368,10 +386,161 @@ class TestWebUI(unittest.TestCase):
             self.assertEqual(data["dim"], 4)
             self.assertEqual(data["model"], "test-model")
             self.assertTrue(data["url"].endswith("/v1/embeddings"))
+
+            # Reject non-http(s) schemes with zero network requests
+            prev_count = _MockEmbedHandler.request_count
+            for bad_url in ("file:///etc/passwd", "ftp://example.com/v1", "gopher://127.0.0.1:6379/"):
+                st_bad, bad_data = self._post_json(
+                    "/api/test-embed",
+                    {"url": bad_url},
+                    headers={"X-MD-RAG-UI": "1"},
+                )
+                self.assertEqual(st_bad, 200)
+                self.assertFalse(bad_data["ok"])
+                self.assertIn("http/https", bad_data["error"])
+            self.assertEqual(_MockEmbedHandler.request_count, prev_count)
+
+            # Untrusted external URL must NOT receive MD_RAG_EMBED_API_KEY
+            _MockEmbedHandler.captured_auth = []
+            with mock.patch.dict(os.environ, {"MD_RAG_EMBED_API_KEY": "super-secret-api-key"}, clear=False):
+                os.environ.pop("MD_RAG_EMBED_URL", None)
+                os.environ.pop("MD_RAG_EMBED_URLS", None)
+                with mock.patch.object(config, "is_loopback_url", return_value=False):
+                    st_ext, ext_data = self._post_json(
+                        "/api/test-embed",
+                        {"url": f"http://127.0.0.1:{mock_port}"},
+                        headers={"X-MD-RAG-UI": "1"},
+                    )
+            self.assertEqual(st_ext, 200)
+            self.assertTrue(ext_data["ok"])
+            self.assertEqual(_MockEmbedHandler.captured_auth, [""])
         finally:
             mock_srv.shutdown()
             mock_srv.server_close()
             t.join(timeout=2.0)
+
+    def test_note_md_only_and_host_rebinding_and_demote_scope(self) -> None:
+        (self.vault / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (self.vault / ".md-rag.json").write_text('{"embed_url":"http://127.0.0.1:11434"}', encoding="utf-8")
+        (self.vault / "knowledge" / "note.md").write_text("# Note\n\n### 2026-12-23 - Keep\n", encoding="utf-8")
+
+        for non_md in (".env", ".md-rag.json", "missing.env"):
+            st, _, _ = self._get_json(f"/api/note?path={quote(non_md)}")
+            self.assertEqual(st, 403, f"Expected 403 for {non_md}")
+
+        # Host header DNS rebinding protection on GET and POST
+        st, _, _ = self._request("GET", "/api/overview", headers={"Host": "evil.example"})
+        self.assertEqual(st, 403)
+        st, _, _ = self._request(
+            "POST",
+            "/api/sync",
+            body=b"{}",
+            headers={"Host": "evil.example:8765", "Content-Type": "application/json", "X-MD-RAG-UI": "1"},
+        )
+        self.assertEqual(st, 403)
+        for ok_host in ("localhost:8765", "[::1]:8765", "127.0.0.1:8765"):
+            st_ok, _, _ = self._request("GET", "/api/overview", headers={"Host": ok_host})
+            self.assertEqual(st_ok, 200, f"Expected 200 for Host={ok_host}")
+
+        # demote_worklog must reject files outside worklog projects dir
+        st, data = self._post_json(
+            "/api/worklogs/demote",
+            {"project": "knowledge/note.md", "pattern": "Keep"},
+            headers={"X-MD-RAG-UI": "1"},
+        )
+        self.assertEqual(st, 403)
+        self.assertFalse(data["ok"])
+
+        # Internal 500 errors must mask exception details
+        with mock.patch.object(self.backend, "get_audit", side_effect=RuntimeError("/secret/internal/path boom")):
+            st500, _, raw500 = self._request("GET", "/api/audit")
+        self.assertEqual(st500, 500)
+        body500 = json.loads(raw500.decode("utf-8"))
+        self.assertEqual(body500, {"ok": False, "error": "Internal server error"})
+
+    def test_private_dir_full_propagation_and_read_only_empty_db_purity(self) -> None:
+        secret_dir = self.vault / "custom_secret"
+        secret_dir.mkdir()
+        (secret_dir / "secret.md").write_text("# Secret\n\nCANARY_UI_CUSTOM_DIR\n", encoding="utf-8")
+
+        priv_db = self.base / "priv_ui.db"
+        priv_backend = web_ui.VaultUIBackend(
+            self.vault,
+            priv_db,
+            private_dirs=["custom_secret"],
+            read_only=False,
+        )
+        priv_srv = web_ui.create_server(priv_backend, host="127.0.0.1", port=0, ui_dir=self.ui_dir)
+        priv_port = priv_srv.server_address[1]
+        t = threading.Thread(target=priv_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            st, _, ov = self._get_json("/api/overview", port=priv_port)
+            self.assertEqual(st, 200)
+            self.assertEqual(ov["stats"]["total_notes"], 3)
+
+            conn = sqlite3.connect(str(priv_db))
+            try:
+                rows = [r[0] for r in conn.execute("SELECT rel_path FROM notes_meta").fetchall()]
+            finally:
+                conn.close()
+            self.assertFalse(any("custom_secret" in rp for rp in rows))
+
+            st, _, sr = self._get_json("/api/search?q=CANARY_UI_CUSTOM_DIR", port=priv_port)
+            self.assertEqual(st, 200)
+            self.assertEqual(sr["count"], 0)
+
+            st, _, g = self._get_json("/api/graph?include_archive=1&semantic_bridges=0", port=priv_port)
+            self.assertEqual(st, 200)
+            self.assertFalse(any("custom_secret" in n["id"] for n in g["nodes"]))
+
+            st, _, aud = self._get_json("/api/audit", port=priv_port)
+            self.assertEqual(st, 200)
+            self.assertEqual(aud["total_files"], 3)
+        finally:
+            priv_srv.shutdown()
+            priv_srv.server_close()
+            t.join(timeout=2.0)
+
+        # --read-only on existing empty DB must NOT touch mtime or create tables/WAL
+        empty_db = self.base / "existing_empty.db"
+        sqlite3.connect(str(empty_db)).close()
+        mtime_before = empty_db.stat().st_mtime_ns
+        ro_backend = web_ui.VaultUIBackend(self.vault, empty_db, read_only=True)
+        ro_srv = web_ui.create_server(ro_backend, host="127.0.0.1", port=0, ui_dir=self.ui_dir)
+        ro_port = ro_srv.server_address[1]
+        t_ro = threading.Thread(target=ro_srv.serve_forever, daemon=True)
+        t_ro.start()
+        try:
+            st1, _, ov1 = self._get_json("/api/overview", port=ro_port)
+            self.assertEqual(st1, 200)
+            self.assertEqual(ov1["stats"]["total_notes"], 0)
+            st2, _, sr2 = self._get_json("/api/search?q=postgres", port=ro_port)
+            self.assertEqual(st2, 200)
+            self.assertEqual(sr2["count"], 0)
+        finally:
+            ro_srv.shutdown()
+            ro_srv.server_close()
+            t_ro.join(timeout=2.0)
+
+        self.assertEqual(empty_db.stat().st_mtime_ns, mtime_before)
+        self.assertFalse(Path(f"{empty_db}-wal").exists())
+        self.assertFalse(Path(f"{empty_db}-shm").exists())
+        conn = sqlite3.connect(str(empty_db))
+        try:
+            tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(tables, [])
+
+    def test_get_note_link_cache_and_invalidation(self) -> None:
+        with mock.patch("local_md_rag.graph.build_vault_graph", wraps=web_ui.graph.build_vault_graph) as spy:
+            self.backend.get_note("knowledge/guide.md")
+            self.backend.get_note("work-logs/projects/api.md")
+            self.assertEqual(spy.call_count, 1)
+            self.backend.trigger_sync(embed=False)
+            self.backend.get_note("knowledge/guide.md")
+            self.assertEqual(spy.call_count, 2)
 
     def test_bundled_ui_assets_use_relative_subpath_urls(self) -> None:
         real_server = web_ui.create_server(

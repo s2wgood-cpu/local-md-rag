@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import unicodedata
 from pathlib import Path
-from typing import Any, Collection, Dict, List, Optional, Sequence, Set, Union
+from typing import Any, Collection, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import urlsplit, urlunsplit
 
 DEFAULT_PRIVATE_DIRS: frozenset[str] = frozenset(
@@ -83,10 +84,11 @@ def is_excluded_parts(
     *,
     private_dirs: Optional[Collection[str]] = None,
 ) -> bool:
-    """Return True if any path component matches a hard-excluded directory."""
+    """Return True if any path component matches a hard-excluded directory (case-insensitive)."""
     excluded = private_dirs if private_dirs is not None else get_private_dirs()
+    excluded_folded = {norm_nfc(x).casefold() for x in excluded}
     for part in parts:
-        if norm_nfc(part) in excluded:
+        if norm_nfc(part).casefold() in excluded_folded:
             return True
     return False
 
@@ -164,14 +166,18 @@ def resolve_worklog_subdirs(vault_dir: Path, worklog_dir: Optional[Path] = None)
 
 
 def normalize_embed_endpoint(raw_url: str) -> str:
-    """Normalize base URL or /v1 URL into a clean /v1/embeddings endpoint without duplication."""
+    """Normalize base URL or /v1 URL into a clean http(s) /v1/embeddings endpoint."""
     cleaned = str(raw_url or "").strip()
     if not cleaned:
         return ""
     parsed = urlsplit(cleaned)
-    if not parsed.scheme or not parsed.netloc:
-        # Handle bare host:port gracefully by assuming http://
+    if "://" not in cleaned and (not parsed.scheme or not parsed.netloc):
+        # Allow bare host:port (e.g. "localhost:11434"), but reject schemes like file:/ or javascript:
+        if parsed.scheme and not re.match(r"^[0-9]+(?:/|$)", parsed.path or ""):
+            return ""
         parsed = urlsplit(f"http://{cleaned}")
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return ""
     path = parsed.path.rstrip("/")
     low = path.lower()
     if low.endswith("/v1/embeddings"):
@@ -182,7 +188,72 @@ def normalize_embed_endpoint(raw_url: str) -> str:
         new_path = f"{path}/embeddings"
     else:
         new_path = f"{path}/v1/embeddings" if path else "/v1/embeddings"
-    return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, ""))
+    return urlunsplit((parsed.scheme.lower(), parsed.netloc, new_path, parsed.query, ""))
+
+
+def is_loopback_url(url: str) -> bool:
+    """Return True if URL is a valid http(s) URL pointing to a loopback host."""
+    ep = normalize_embed_endpoint(url)
+    if not ep:
+        return False
+    host = (urlsplit(ep).hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def url_origin(url: str) -> Tuple[str, str, int]:
+    """Return normalized (scheme, hostname, port) origin tuple, or ('', '', 0) if invalid."""
+    ep = normalize_embed_endpoint(url)
+    if not ep:
+        return ("", "", 0)
+    parsed = urlsplit(ep)
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower()
+    if not scheme or not hostname:
+        return ("", "", 0)
+    try:
+        port = parsed.port
+    except ValueError:
+        return ("", "", 0)
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, hostname, eff_port)
+
+
+def get_trusted_embed_origins(
+    embed_urls: Optional[Sequence[str]] = None,
+) -> Set[Tuple[str, str, int]]:
+    """Return origins from explicit embed_urls arg or env vars ONLY (never .md-rag.json)."""
+    raw_items: List[str] = []
+    if embed_urls is not None:
+        raw_items.extend(str(u) for u in embed_urls if str(u).strip())
+    else:
+        env_multi = os.environ.get("MD_RAG_EMBED_URLS", "").strip()
+        env_single = os.environ.get("MD_RAG_EMBED_URL", "").strip()
+        if env_multi:
+            raw_items.extend(part.strip() for part in env_multi.split(",") if part.strip())
+        elif env_single:
+            raw_items.append(env_single)
+
+    origins: Set[Tuple[str, str, int]] = set()
+    for item in raw_items:
+        origin = url_origin(item)
+        if origin[0] and origin[1]:
+            origins.add(origin)
+    return origins
+
+
+def should_send_embed_api_key(
+    url: str,
+    *,
+    trusted_origins: Optional[Set[Tuple[str, str, int]]] = None,
+) -> bool:
+    """Return True only for loopback URLs or explicitly trusted (env/CLI) origins."""
+    if is_loopback_url(url):
+        return True
+    origin = url_origin(url)
+    if not origin[0] or not origin[1]:
+        return False
+    allowed = trusted_origins if trusted_origins is not None else get_trusted_embed_origins()
+    return origin in allowed
 
 
 def get_embed_urls(

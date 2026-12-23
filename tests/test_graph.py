@@ -235,5 +235,28 @@ class TestVaultGraph(unittest.TestCase):
         self.assertEqual(missing["nodes"], [])
 
 
+    def test_casefold_private_dir_and_corrupt_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            case_vault = Path(tmpdir) / "vault"
+            (case_vault / "knowledge").mkdir(parents=True)
+            (case_vault / "knowledge" / "ok.md").write_text("# OK\n", encoding="utf-8")
+            upper_priv = case_vault / "Private-Vault"
+            upper_priv.mkdir()
+            (upper_priv / "upper.md").write_text("# Upper Secret\n", encoding="utf-8")
+
+            corrupt_db = Path(tmpdir) / "corrupt.db"
+            corrupt_db.write_bytes(b"not a valid sqlite database")
+
+            g = graph.build_vault_graph(
+                case_vault,
+                corrupt_db,
+                include_semantic_bridges=True,
+            )
+            self.assertTrue(g["ok"])
+            node_ids = {n["id"] for n in g["nodes"]}
+            self.assertEqual(node_ids, {"knowledge/ok.md"})
+            self.assertEqual(g["stats"]["semantic_bridges"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

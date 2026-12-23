@@ -226,5 +226,66 @@ class TestSearchEngine(unittest.TestCase):
             conn.close()
 
 
+    def test_case_insensitive_private_dir_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            case_vault = Path(tmpdir) / "vault"
+            case_db = Path(tmpdir) / "index.db"
+            (case_vault / "knowledge").mkdir(parents=True)
+            (case_vault / "knowledge" / "ok.md").write_text("# OK\n\nVisible note.\n", encoding="utf-8")
+            upper_priv = case_vault / "Private-Vault"
+            upper_priv.mkdir()
+            (upper_priv / "secret.md").write_text("# Upper Secret\n\nCANARY_UPPER_PRIVATE\n", encoding="utf-8")
+
+            self.assertTrue(config.is_excluded_parts(["Private-Vault", "secret.md"]))
+            search.sync_index(case_vault, case_db, force=True, auto_sync_ttl=0.0)
+            res = search.search_vault("CANARY_UPPER_PRIVATE", vault_dir=case_vault, db_path=case_db, log_query=False)
+            self.assertEqual(res["count"], 0)
+            stats = search.get_index_stats(case_db, vault_dir=case_vault)
+            self.assertEqual(stats["total_notes"], 1)
+            self.assertEqual(stats["secret_vault_count"], 0)
+
+    def test_snippet_refuses_symlink_into_private_vault_when_preindexed(self) -> None:
+        victim = self.vault / "knowledge" / "preindexed.md"
+        victim.write_text("# Preindexed Note\n\nPublic placeholder content for token alpha.\n", encoding="utf-8")
+        search.sync_index(self.vault, self.db, force=True, auto_sync_ttl=0.0)
+
+        # Replace previously indexed file with symlink into private-vault after indexing
+        victim.unlink()
+        try:
+            victim.symlink_to(self.vault / "private-vault" / "secret.md")
+        except OSError:
+            self.skipTest("Symlinks not supported on this filesystem")
+
+        # Search in read_only mode (no re-sync) must NOT read snippet from private-vault target
+        res = search.search_vault(
+            "Preindexed Note",
+            vault_dir=self.vault,
+            db_path=self.db,
+            log_query=False,
+            read_only=True,
+        )
+        self.assertGreaterEqual(res["count"], 1)
+        for item in res["results"]:
+            self.assertNotIn("CANARY_PRIVATE_DEFAULT_TOKEN", item.get("snippet", ""))
+
+    def test_read_only_empty_db_untouched(self) -> None:
+        import sqlite3
+
+        empty_db = Path(self._tmp.name) / "empty.db"
+        sqlite3.connect(str(empty_db)).close()
+        mtime_before = empty_db.stat().st_mtime_ns
+
+        stats = search.get_index_stats(empty_db, vault_dir=self.vault, read_only=True)
+        self.assertTrue(stats["exists"])
+        self.assertEqual(stats["total_notes"], 0)
+
+        res = search.search_vault("docker", vault_dir=self.vault, db_path=empty_db, read_only=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["count"], 0)
+        self.assertEqual(empty_db.stat().st_mtime_ns, mtime_before)
+        self.assertFalse(Path(f"{empty_db}-wal").exists())
+        self.assertFalse(Path(f"{empty_db}-shm").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

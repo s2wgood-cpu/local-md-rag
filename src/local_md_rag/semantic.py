@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Set, Tuple, Union
+from urllib.parse import urlsplit
 
 from . import config
 
@@ -541,6 +542,27 @@ def _build_embed_request(
     return urllib.request.Request(endpoint_url, data=payload, headers=headers, method="POST")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable HTTP redirects on embedding endpoints to prevent SSRF pivots."""
+
+    def redirect_request(
+        self,
+        req: Any,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "Redirects disabled for embedding endpoints",
+            headers,
+            fp,
+        )
+
+
 def _post_embeddings(
     url_or_base: str,
     inputs: Union[str, List[str]],
@@ -551,13 +573,23 @@ def _post_embeddings(
 ) -> List[List[float]]:
     t_start = time.perf_counter()
     endpoint = config.normalize_embed_endpoint(url_or_base)
+    if not endpoint or urlsplit(endpoint).scheme.lower() not in {"http", "https"}:
+        raise ValueError("Only http/https embedding URLs are allowed")
     eff_model = config.get_embed_model() if model is None else model
-    eff_key = config.get_embed_api_key() if api_key is None else api_key
+    if api_key is not None:
+        eff_key = str(api_key).strip()
+    else:
+        eff_key = (
+            config.get_embed_api_key()
+            if config.should_send_embed_api_key(endpoint)
+            else ""
+        )
     expected = 1 if isinstance(inputs, str) else len(inputs)
 
     req = _build_embed_request(endpoint, inputs, model=eff_model, api_key=eff_key)
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=max(0.03, float(timeout_s))) as resp:
+        with opener.open(req, timeout=max(0.03, float(timeout_s))) as resp:
             body = resp.read()
     except urllib.error.HTTPError as exc:
         if exc.code in (400, 500) and isinstance(inputs, str) and len(inputs) > 220:
@@ -566,7 +598,7 @@ def _post_embeddings(
                 raise
             shrunk = inputs[:220].rstrip()
             retry_req = _build_embed_request(endpoint, shrunk, model=eff_model, api_key=eff_key)
-            with urllib.request.urlopen(retry_req, timeout=retry_timeout) as resp:
+            with opener.open(retry_req, timeout=retry_timeout) as resp:
                 body = resp.read()
         else:
             raise
@@ -710,10 +742,19 @@ def _score_categories(
     return (best_cat, scores)
 
 
-def _safe_resolve_vault_file(root_resolved: Path, rel_path: str) -> Optional[Path]:
-    private_dirs = config.get_private_dirs(vault_dir=root_resolved)
+def _safe_resolve_vault_file(
+    root_resolved: Path,
+    rel_path: str,
+    *,
+    private_dirs: Optional[Collection[str]] = None,
+) -> Optional[Path]:
+    resolved_private = (
+        private_dirs
+        if private_dirs is not None
+        else config.get_private_dirs(vault_dir=root_resolved)
+    )
     parts = [config.norm_nfc(p) for p in rel_path.replace("\\", "/").lstrip("/").split("/") if p]
-    if not parts or config.is_excluded_parts(parts, private_dirs=private_dirs):
+    if not parts or config.is_excluded_parts(parts, private_dirs=resolved_private):
         return None
     lex_path = root_resolved.joinpath(*parts)
     try:
@@ -722,7 +763,7 @@ def _safe_resolve_vault_file(root_resolved: Path, rel_path: str) -> Optional[Pat
     except (OSError, ValueError):
         return None
     res_parts = [config.norm_nfc(p) for p in resolved_rel.parts]
-    if not res_parts or config.is_excluded_parts(res_parts, private_dirs=private_dirs):
+    if not res_parts or config.is_excluded_parts(res_parts, private_dirs=resolved_private):
         return None
     if not resolved.is_file():
         return None
@@ -766,6 +807,7 @@ def sync_embeddings(
     prompt_style: Optional[str] = None,
     model: Optional[str] = None,
     api_key: Optional[str] = None,
+    private_dirs: Optional[frozenset[str]] = None,
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Build or incrementally update semantic chunk embeddings in SQLite."""
@@ -776,7 +818,13 @@ def sync_embeddings(
     safe_batch = max(1, int(batch_size or 1))
     tier_filter = resolve_embed_tiers(tiers)
     urls = config.get_embed_urls(embed_urls=embed_urls, vault_dir=root_resolved)
-    private_dirs = config.get_private_dirs(vault_dir=root_resolved)
+    base_private = config.get_private_dirs(vault_dir=root_resolved)
+    if private_dirs:
+        resolved_private = frozenset(
+            set(base_private) | {config.norm_nfc(p) for p in private_dirs if str(p).strip()}
+        )
+    else:
+        resolved_private = base_private
     resolved_prompt_style = config.get_embed_prompt_style(prompt_style, vault_dir=root_resolved)
     resolved_model = (
         config.get_embed_model(vault_dir=root_resolved) if model is None else str(model).strip()
@@ -803,7 +851,13 @@ def sync_embeddings(
     # Ensure FTS5 notes_meta is fresh first
     from . import search as search_mod
 
-    search_mod.sync_index(vault_dir, db_path, force=False, auto_sync_ttl=0.0)
+    search_mod.sync_index(
+        vault_dir,
+        db_path,
+        force=False,
+        auto_sync_ttl=0.0,
+        private_dirs=resolved_private,
+    )
 
     existed_before = db_path.exists()
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -841,7 +895,7 @@ def sync_embeddings(
         prune_paths = [
             rp
             for rp in existing_chunk_paths
-            if rp not in meta_map or config.is_excluded_parts(rp.split("/"), private_dirs=private_dirs)
+            if rp not in meta_map or config.is_excluded_parts(rp.split("/"), private_dirs=resolved_private)
         ]
         if prune_paths:
             for start in range(0, len(prune_paths), 200):
@@ -941,7 +995,7 @@ def sync_embeddings(
 
         eligible: List[Tuple[str, str, float, str, str]] = []
         for rp, (tier, tier_weight, title, updated) in meta_map.items():
-            if config.is_excluded_parts(rp.split("/"), private_dirs=private_dirs):
+            if config.is_excluded_parts(rp.split("/"), private_dirs=resolved_private):
                 continue
             if tier == "catalog" and not include_catalog:
                 continue
@@ -960,7 +1014,7 @@ def sync_embeddings(
         chunks_total = 0
 
         for rp, tier, tier_weight, title, updated in eligible:
-            resolved = _safe_resolve_vault_file(root_resolved, rp)
+            resolved = _safe_resolve_vault_file(root_resolved, rp, private_dirs=resolved_private)
             if resolved is None:
                 continue
             try:
@@ -1200,13 +1254,19 @@ def search_semantic_chunks(
     category: Optional[str] = None,
     category_only: bool = False,
     vault_dir: Optional[Path] = None,
+    private_dirs: Optional[Collection[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Fast cosine similarity search over float16 chunk_embeddings rows."""
     q_norm = l2_normalize(query_vec)
     if not q_norm:
         return []
 
-    private_dirs = config.get_private_dirs(vault_dir=vault_dir)
+    base_private = config.get_private_dirs(vault_dir=vault_dir)
+    resolved_private = (
+        frozenset(set(base_private) | {config.norm_nfc(p) for p in private_dirs if str(p).strip()})
+        if private_dirs
+        else base_private
+    )
     resolved_cat = resolve_category(category) if category else None
     allowed_set: Optional[Set[str]] = (
         {config.norm_nfc(p).replace("\\", "/").lstrip("/") for p in allowed_paths}
@@ -1252,7 +1312,7 @@ def search_semantic_chunks(
     filtered_rows: List[Tuple[Any, ...]] = []
     for r in rows:
         rp = str(r[1])
-        if config.is_excluded_parts(rp.split("/"), private_dirs=private_dirs):
+        if config.is_excluded_parts(rp.split("/"), private_dirs=resolved_private):
             continue
         if allowed_set is not None and rp not in allowed_set:
             continue
@@ -1369,19 +1429,25 @@ def extract_fts_chunks(
     query_terms: Sequence[str],
     *,
     limit: int = 8,
+    private_dirs: Optional[Collection[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Offline fallback: extract best-matching markdown sections from FTS5 top notes."""
     root_resolved = Path(vault_dir).resolve()
     safe_limit = max(1, int(limit or 8))
     clean_terms = [config.norm_nfc(t).lower() for t in query_terms if t and len(str(t).strip()) >= 2]
-    private_dirs = config.get_private_dirs(vault_dir=root_resolved)
+    base_private = config.get_private_dirs(vault_dir=root_resolved)
+    resolved_private = (
+        frozenset(set(base_private) | {config.norm_nfc(p) for p in private_dirs if str(p).strip()})
+        if private_dirs
+        else base_private
+    )
 
     candidates: List[Dict[str, Any]] = []
     for f_rank, note in enumerate(fts_results):
         rp = str(note.get("rel_path") or "")
-        if not rp or config.is_excluded_parts(rp.split("/"), private_dirs=private_dirs):
+        if not rp or config.is_excluded_parts(rp.split("/"), private_dirs=resolved_private):
             continue
-        resolved = _safe_resolve_vault_file(root_resolved, rp)
+        resolved = _safe_resolve_vault_file(root_resolved, rp, private_dirs=resolved_private)
         if resolved is None:
             continue
         try:

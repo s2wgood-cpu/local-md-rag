@@ -21,6 +21,8 @@
     searchChunks: 1,
     searchHits: [],
     traceIndex: 0,
+    traceSeq: 0,
+    simSeq: 0,
     traceTimer: 0,
     bridgeTimer: 0,
     graphMinFetchedSim: 1,
@@ -559,7 +561,7 @@
       state.graphData = data;
       state.graphMinFetchedSim = minSimNum;
       if (!data.nodes || data.nodes.length === 0) {
-        statusEl.textContent = "No notes found in index yet. Run Sync index to build the graph.";
+        statusEl.textContent = "No Markdown notes found in vault";
         statusEl.hidden = false;
       } else {
         statusEl.hidden = true;
@@ -576,6 +578,7 @@
 
   /* ---- Global Search -> Live Graph Highlight ---- */
   function runGlobalHighlight(query) {
+    var seq = ++state.traceSeq;
     var q = (query || "").trim();
     $("global-search-clear").hidden = q.length === 0;
     if (!q) {
@@ -588,6 +591,7 @@
 
     var url = "/api/search?q=" + encodeURIComponent(q) + "&limit=30&chunks=0&semantic=auto";
     apiGet(url).then(function (data) {
+      if (seq !== state.traceSeq) return;
       var results = Array.isArray(data.results) ? data.results : [];
       var matchMap = new Map();
       var ordered = [];
@@ -635,6 +639,7 @@
       toast("Enter a query to run retrieval", "err");
       return;
     }
+    var seq = ++state.simSeq;
     var gSyncInput = $("global-search-input");
     if (gSyncInput && gSyncInput.value.trim() !== q) {
       gSyncInput.value = q;
@@ -658,6 +663,7 @@
     ));
 
     apiGet("/api/search?" + params.join("&")).then(function (data) {
+      if (seq !== state.simSeq) return;
       renderSearchResults(data);
       // Also mirror highlights onto graph
       var map = new Map();
@@ -673,6 +679,7 @@
       state.searchHits = ordered;
       if (state.graph) state.graph.setSearchMatches(map);
     }).catch(function (err) {
+      if (seq !== state.simSeq) return;
       clearEl(container);
       container.appendChild(el("div", { className: "empty-state" },
         el("p", { className: "empty-title", text: "Search failed" }),
@@ -869,7 +876,7 @@
           var eList = el("div", { className: "entries-list" });
           for (var e = 0; e < wl.entries.length; e++) {
             (function (entry) {
-              var pattern = entry.timestamp || entry.heading || "";
+              var pattern = entry.heading || entry.timestamp || "";
               var row = el("div", { className: "entry-row" },
                 el("div", { className: "entry-main" },
                   el("div", { className: "entry-heading", text: entry.heading || entry.timestamp }),
@@ -994,7 +1001,10 @@
       var listEl = el("div", { className: "audit-list" });
       for (var k = 0; k < groups[g].items.length; k++) {
         (function (rawItem) {
-          var pathCandidate = String(rawItem).split(" -> ")[0].split(" (")[0].trim();
+          var pathCandidate = String(rawItem)
+            .split(" -> ")[0]
+            .replace(/\s+\(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|bytes?|entries?|entry|links?|lines?|chunks?|items?|chars?|words?)\)$/i, "")
+            .trim();
           listEl.appendChild(el("button", {
             type: "button",
             className: "audit-item",
@@ -1020,7 +1030,33 @@
   /* ---- View 5: Agent & MCP Setup ---- */
   function loadMcpConfig() {
     return apiGet("/api/mcp-config").then(function (data) {
-      state.mcpClients = data.clients || {};
+      var clients = (data && data.clients && typeof data.clients === "object" && Object.keys(data.clients).length > 0)
+        ? data.clients
+        : null;
+      if (!clients && data && typeof data === "object") {
+        var knownKeys = ["claude_desktop", "cursor", "windsurf", "claude_code", "antigravity"];
+        var defaultLabels = {
+          claude_desktop: "Claude Desktop",
+          cursor: "Cursor",
+          windsurf: "Windsurf",
+          claude_code: "Claude Code",
+          antigravity: "Antigravity"
+        };
+        var synthesized = {};
+        for (var i = 0; i < knownKeys.length; i++) {
+          var k = knownKeys[i];
+          if (data[k] !== undefined && data[k] !== null) {
+            var entry = data[k];
+            if (typeof entry === "object" && entry.json !== undefined) {
+              synthesized[k] = entry;
+            } else {
+              synthesized[k] = { label: defaultLabels[k] || k, json: entry };
+            }
+          }
+        }
+        clients = synthesized;
+      }
+      state.mcpClients = clients || {};
       var keys = Object.keys(state.mcpClients);
       if (keys.length === 0) {
         $("mcp-json-output").textContent = "No MCP client templates returned by server.";
@@ -1123,8 +1159,21 @@
     if (icon) icon.classList.add("is-spinning");
 
     apiPost("/api/sync", { embed: Boolean(embed) })
-      .then(function () {
-        toast(embed ? "Index & embeddings synced" : "FTS5 index synced", "ok");
+      .then(function (data) {
+        if (embed) {
+          var embedRes = data && data.embed;
+          if (!embedRes) {
+            toast("FTS5 synced · embeddings skipped (no embed URL configured)");
+          } else if (embedRes.ok === false) {
+            toast("FTS5 synced · embedding failed: " + (embedRes.error || "unknown error"), "err");
+          } else if (embedRes.ok === true) {
+            toast("Index & embeddings synced", "ok");
+          } else {
+            toast("FTS5 synced · embeddings skipped (no embed URL configured)");
+          }
+        } else {
+          toast("FTS5 index synced", "ok");
+        }
         return Promise.all([loadOverview(), loadGraph()]);
       })
       .catch(function (err) {
@@ -1672,17 +1721,15 @@
       } else if (evt.key === "2") {
         switchView("search");
       } else if (evt.key === "3") {
-        if (state.view === "graph" && state.graph) {
-          var nextProj = state.graph.options.projection === "3d" ? "2d" : "3d";
-          state.graph.setProjection(nextProj);
-          syncProjectionUI(nextProj);
-        } else {
-          switchView("worklogs");
-        }
+        switchView("worklogs");
       } else if (evt.key === "4") {
         switchView("health");
       } else if (evt.key === "5") {
         switchView("mcp");
+      } else if (evt.key.toLowerCase() === "p" && state.view === "graph" && state.graph) {
+        var nextProj = state.graph.options.projection === "3d" ? "2d" : "3d";
+        state.graph.setProjection(nextProj);
+        syncProjectionUI(nextProj);
       } else if (evt.key.toLowerCase() === "t") {
         toggleTheme();
       } else if (evt.key.toLowerCase() === "f" && state.view === "graph" && state.graph) {

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import webbrowser
 from datetime import datetime
@@ -103,6 +104,18 @@ def _parse_float(val: Optional[str], default: float, *, minimum: float = 0.0, ma
     return max(minimum, min(maximum, parsed))
 
 
+def _parse_host_header(raw_host: str) -> str:
+    """Extract lowercase hostname from HTTP Host header (supporting IPv6 brackets)."""
+    cleaned = str(raw_host or "").strip()
+    if not cleaned or any(ch in cleaned for ch in ("/", "\\", "@", " ", "\t", "\r", "\n")):
+        return ""
+    try:
+        parsed = urlsplit(f"http://{cleaned}")
+    except ValueError:
+        return ""
+    return (parsed.hostname or "").lower()
+
+
 def _mtime_date_str(path: Path) -> str:
     return datetime.fromtimestamp(path.stat().st_mtime).astimezone().strftime("%Y-%m-%d")
 
@@ -135,6 +148,48 @@ class VaultUIBackend:
             vault_dir=self.vault_dir,
         )
         self.app_label = str(app_label or "local-md-rag")
+        self._link_cache_lock = threading.Lock()
+        self._link_cache: Optional[Tuple[float, float, Dict[str, List[str]], Dict[str, List[str]]]] = None
+
+    def _invalidate_link_cache(self) -> None:
+        with self._link_cache_lock:
+            self._link_cache = None
+
+    def _get_link_index(self) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+        """Return cached (outlinks_map, backlinks_map) with 60s TTL + db_mtime key."""
+        try:
+            db_mtime = self.db_path.stat().st_mtime if self.db_path.exists() else 0.0
+        except OSError:
+            db_mtime = 0.0
+        now = time.monotonic()
+        with self._link_cache_lock:
+            if self._link_cache is not None:
+                cached_ts, cached_mtime, out_map, back_map = self._link_cache
+                if (now - cached_ts) < 60.0 and cached_mtime == db_mtime:
+                    return out_map, back_map
+
+        g = graph.build_vault_graph(
+            self.vault_dir,
+            None,
+            private_dirs=self.private_dirs,
+            include_archive=True,
+            include_semantic_bridges=False,
+        )
+        out_sets: Dict[str, set[str]] = {}
+        back_sets: Dict[str, set[str]] = {}
+        for e in g.get("edges") or []:
+            if e.get("type") != "wikilink":
+                continue
+            src = str(e.get("source") or "")
+            tgt = str(e.get("target") or "")
+            if src and tgt:
+                out_sets.setdefault(src, set()).add(tgt)
+                back_sets.setdefault(tgt, set()).add(src)
+        out_map = {k: sorted(v) for k, v in out_sets.items()}
+        back_map = {k: sorted(v) for k, v in back_sets.items()}
+        with self._link_cache_lock:
+            self._link_cache = (time.monotonic(), db_mtime, out_map, back_map)
+        return out_map, back_map
 
     def _resolve_safe_note_path(self, rel_path: str) -> Tuple[Path, str]:
         """Validate rel_path resolves inside vault_dir and outside private_dirs."""
@@ -167,6 +222,9 @@ class VaultUIBackend:
         res_parts = [config.norm_nfc(p) for p in resolved_rel.parts]
         if not res_parts or config.is_excluded_parts(res_parts, private_dirs=self.private_dirs):
             raise PermissionError("Access denied")
+
+        if resolved.suffix.lower() != ".md":
+            raise PermissionError("Only Markdown (.md) notes can be read")
 
         if not resolved.exists() or not resolved.is_file():
             raise FileNotFoundError(f"Note not found: {raw}")
@@ -210,11 +268,22 @@ class VaultUIBackend:
     def get_overview(self) -> Dict[str, Any]:
         if not self.db_path.exists() and not self.read_only:
             try:
-                search.sync_index(self.vault_dir, self.db_path, force=False, auto_sync_ttl=0.0)
+                search.sync_index(
+                    self.vault_dir,
+                    self.db_path,
+                    force=False,
+                    auto_sync_ttl=0.0,
+                    private_dirs=self.private_dirs,
+                )
             except Exception:
                 pass
 
-        stats = search.get_index_stats(self.db_path, vault_dir=self.vault_dir)
+        stats = search.get_index_stats(
+            self.db_path,
+            vault_dir=self.vault_dir,
+            private_dirs=self.private_dirs,
+            read_only=self.read_only,
+        )
         audit = self.get_audit()
 
         health = {
@@ -309,6 +378,8 @@ class VaultUIBackend:
             category=str(category or ""),
             category_only=bool(category_only),
             embed_urls=self._explicit_embed_urls,
+            private_dirs=self.private_dirs,
+            read_only=self.read_only,
         )
 
         # Defense in depth against any extra private_dirs
@@ -375,23 +446,9 @@ class VaultUIBackend:
             for s in raw_sections
         ]
 
-        g = graph.build_vault_graph(
-            self.vault_dir,
-            None,
-            private_dirs=self.private_dirs,
-            include_archive=True,
-            include_semantic_bridges=False,
-        )
-        outlinks = sorted(
-            e["target"]
-            for e in g.get("edges") or []
-            if e.get("type") == "wikilink" and e.get("source") == norm_rel
-        )
-        backlinks = sorted(
-            e["source"]
-            for e in g.get("edges") or []
-            if e.get("type") == "wikilink" and e.get("target") == norm_rel
-        )
+        out_map, back_map = self._get_link_index()
+        outlinks = list(out_map.get(norm_rel, ()))
+        backlinks = list(back_map.get(norm_rel, ()))
 
         truncated = len(raw_text) > MAX_NOTE_CONTENT_CHARS
         content = raw_text[:MAX_NOTE_CONTENT_CHARS] if truncated else raw_text
@@ -491,7 +548,7 @@ class VaultUIBackend:
         if not pat_clean:
             raise ValueError("pattern is required")
 
-        wl_root, _, arch_dir = config.resolve_worklog_subdirs(self.vault_dir)
+        wl_root, proj_dir, arch_dir = config.resolve_worklog_subdirs(self.vault_dir)
         try:
             master = log_append.resolve_master(proj_clean, vault_dir=self.vault_dir, worklog_dir=wl_root)
             master = log_append._validate_path_in_vault(master, self.vault_dir, self.private_dirs)
@@ -500,6 +557,10 @@ class VaultUIBackend:
             if "escapes" in msg or "excluded private" in msg:
                 raise PermissionError("Access denied") from exc
             raise
+
+        proj_resolved = proj_dir.resolve()
+        if master.suffix.lower() != ".md" or master.parent.resolve() != proj_resolved:
+            raise PermissionError("Demote target must be a Markdown file inside worklog projects directory")
 
         today_iso = log_append._now_local().strftime("%Y-%m-%d")
         demoted_count = 0
@@ -517,7 +578,14 @@ class VaultUIBackend:
                 new_content = log_append.touch_yaml_updated(new_content, today_iso)
                 log_append._atomic_write_text(master, new_content)
 
-        search.sync_index(self.vault_dir, self.db_path, force=False, auto_sync_ttl=0.0)
+        search.sync_index(
+            self.vault_dir,
+            self.db_path,
+            force=False,
+            auto_sync_ttl=0.0,
+            private_dirs=self.private_dirs,
+        )
+        self._invalidate_link_cache()
         return {
             "ok": True,
             "demoted": demoted_count,
@@ -527,14 +595,22 @@ class VaultUIBackend:
     def trigger_sync(self, embed: bool = False) -> Dict[str, Any]:
         if self.read_only:
             raise PermissionError("Server is running in read-only mode")
-        fts_res = search.sync_index(self.vault_dir, self.db_path, force=False, auto_sync_ttl=0.0)
+        fts_res = search.sync_index(
+            self.vault_dir,
+            self.db_path,
+            force=False,
+            auto_sync_ttl=0.0,
+            private_dirs=self.private_dirs,
+        )
         embed_res: Optional[Dict[str, Any]] = None
         if embed and self.embed_urls:
             embed_res = semantic.sync_embeddings(
                 self.vault_dir,
                 self.db_path,
                 embed_urls=self.embed_urls,
+                private_dirs=self.private_dirs,
             )
+        self._invalidate_link_cache()
         return {
             "ok": True,
             "fts": fts_res,
@@ -542,7 +618,7 @@ class VaultUIBackend:
         }
 
     def get_audit(self) -> Dict[str, Any]:
-        report = auditor.audit_vault(self.vault_dir)
+        report = auditor.audit_vault(self.vault_dir, private_dirs=self.private_dirs)
         return self._filter_audit_for_extra_private_dirs(report)
 
     def get_mcp_configs(self) -> Dict[str, Any]:
@@ -556,6 +632,7 @@ class VaultUIBackend:
             "args": args,
         }
         std_config = {"mcpServers": {"local-md-rag": server_entry}}
+        cli_cmd = f"claude mcp add local-md-rag -- md-rag-mcp {' '.join(args)}"
 
         return {
             "ok": True,
@@ -566,7 +643,34 @@ class VaultUIBackend:
             "windsurf": std_config,
             "claude_code": std_config,
             "antigravity": std_config,
-            "cli_claude_code": f"claude mcp add local-md-rag -- md-rag-mcp {' '.join(args)}",
+            "cli_claude_code": cli_cmd,
+            "clients": {
+                "claude_desktop": {
+                    "label": "Claude Desktop",
+                    "config_path_hint": "~/Library/Application Support/Claude/claude_desktop_config.json (macOS) · %APPDATA%/Claude/claude_desktop_config.json (Windows)",
+                    "json": std_config,
+                },
+                "cursor": {
+                    "label": "Cursor",
+                    "config_path_hint": "~/.cursor/mcp.json or .cursor/mcp.json",
+                    "json": std_config,
+                },
+                "windsurf": {
+                    "label": "Windsurf",
+                    "config_path_hint": "~/.codeium/windsurf/mcp_config.json",
+                    "json": std_config,
+                },
+                "claude_code": {
+                    "label": "Claude Code",
+                    "config_path_hint": f"CLI: {cli_cmd}  (or .mcp.json)",
+                    "json": std_config,
+                },
+                "antigravity": {
+                    "label": "Antigravity",
+                    "config_path_hint": "~/.gemini/antigravity/mcp_config.json",
+                    "json": std_config,
+                },
+            },
         }
 
     def test_embed_endpoint(self, url: str = "", model: str = "") -> Dict[str, Any]:
@@ -575,7 +679,22 @@ class VaultUIBackend:
             return {"ok": False, "url": "", "error": "No embedding URL configured"}
 
         normalized_url = config.normalize_embed_endpoint(target_raw)
+        if not normalized_url:
+            return {
+                "ok": False,
+                "url": target_raw,
+                "error": "Invalid embedding URL (only http/https allowed)",
+            }
+
         eff_model = str(model or "").strip() or config.get_embed_model(vault_dir=self.vault_dir)
+        trusted = config.get_trusted_embed_origins(
+            self._explicit_embed_urls if self._explicit_embed_urls is not None else None
+        )
+        eff_key = (
+            config.get_embed_api_key()
+            if config.should_send_embed_api_key(normalized_url, trusted_origins=trusted)
+            else ""
+        )
         t0 = time.perf_counter()
         try:
             vecs = semantic._post_embeddings(
@@ -583,6 +702,7 @@ class VaultUIBackend:
                 "health check",
                 timeout_s=3.0,
                 model=eff_model,
+                api_key=eff_key,
             )
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             return {
@@ -666,6 +786,19 @@ class _ObservatoryRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _check_host_header(self) -> bool:
+        bind_host = str(self.server.server_address[0] or "").strip().lower()
+        if bind_host not in ALLOWED_LOCAL_ORIGINS:
+            return True
+        hostname = _parse_host_header(self.headers.get("Host", ""))
+        if not hostname or hostname not in ALLOWED_LOCAL_ORIGINS:
+            self._send_json(
+                {"ok": False, "error": "Forbidden Host header"},
+                status=HTTPStatus.FORBIDDEN,
+            )
+            return False
+        return True
+
     def _check_post_security(self) -> bool:
         if self.headers.get("X-MD-RAG-UI") != "1":
             self._send_json(
@@ -715,6 +848,8 @@ class _ObservatoryRequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._check_host_header():
+            return
         parsed = urlsplit(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query, keep_blank_values=True)
@@ -791,12 +926,18 @@ class _ObservatoryRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
         except Exception as exc:
-            self._send_json({"ok": False, "error": f"Internal error: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            print(f"[md-rag-ui] Internal server error: {exc}", file=sys.stderr)
+            self._send_json(
+                {"ok": False, "error": "Internal server error"},
+                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
             return
 
         self._send_json({"ok": False, "error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._check_host_header():
+            return
         if not self._check_post_security():
             return
 
@@ -832,7 +973,11 @@ class _ObservatoryRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
         except Exception as exc:
-            self._send_json({"ok": False, "error": f"Internal error: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            print(f"[md-rag-ui] Internal server error: {exc}", file=sys.stderr)
+            self._send_json(
+                {"ok": False, "error": "Internal server error"},
+                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
             return
 
         self._send_json({"ok": False, "error": "Not found"}, status=HTTPStatus.NOT_FOUND)
