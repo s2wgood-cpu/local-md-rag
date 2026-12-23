@@ -597,7 +597,7 @@ class TestScandirWalker(unittest.TestCase):
         path, mtime, size = found["notes/a.md"]
         self.assertEqual(path, (self.vault / "notes" / "a.md").resolve())
         self.assertIsInstance(mtime, float)
-        self.assertEqual(size, len(b"# A\n\nalpha\n"))
+        self.assertEqual(size, (self.vault / "notes" / "a.md").stat().st_size)
 
     def test_missing_or_file_vault_returns_empty(self) -> None:
         self.assertEqual(search._walk_vault_markdown(self.root / "nope"), {})
