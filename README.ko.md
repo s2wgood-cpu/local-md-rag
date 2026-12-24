@@ -283,6 +283,13 @@ export MD_RAG_EMBED_PROMPT_STYLE="embeddinggemma"
 md-rag-search --embed-sync --vault ./starter-vault
 ```
 
+> **초저사양 실전 예시 (구형 `POCO F1` · 순수 CPU 상시 구동)**: 실제 2018년산 **POCO F1**(Snapdragon 845, 가용 RAM `5.4 GiB`, Debian 13 / Mobian, CPU 전용, `-t 4 -c 2048 -b 512 -ub 512`)에 `embeddinggemma-2-Q8_0.gguf`(`296 MB`)를 상시 띄워 색인·검색에 쓰고 있습니다. 실측 `llama-server` 상주 메모리(`RSS`)는 **`626.5 MiB`**(전체 RAM의 `11.2%`, 여유 RAM **`4.4 GiB`**)뿐이며, float16 저장으로 float32 대비 벡터 메모리까지 절반이라 **일반 PC·노트북에서는 훨씬 여유롭게 상시 활용할 수 있습니다.**
+>
+> ```bash
+> llama-server -m embeddinggemma-2-Q8_0.gguf --embeddings --pooling mean \
+>   --host 127.0.0.1 --port 18082 -c 2048 -b 512 -ub 512 -t 4 --no-ui
+> ```
+
 ### OpenAI (`text-embedding-3-small`)
 
 ```bash

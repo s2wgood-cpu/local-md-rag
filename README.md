@@ -276,6 +276,13 @@ export MD_RAG_EMBED_PROMPT_STYLE="embeddinggemma"
 md-rag-search --embed-sync --vault ./starter-vault
 ```
 
+> **Low-memory real-world example (`POCO F1`, CPU-only)**: We run `embeddinggemma-2-Q8_0.gguf` (`296 MB`) continuously on a 2018 **POCO F1** (Snapdragon 845, `5.4 GiB` usable RAM, Debian 13 / Mobian, CPU-only, `-t 4 -c 2048 -b 512 -ub 512`). Measured resident memory (`RSS`) of `llama-server` is only **`626.5 MiB`** (`11.2%` of RAM, leaving **`4.4 GiB` available**), and float16 vector packing halves index memory vs float32 — so keeping it running on a regular laptop or mini PC uses virtually negligible RAM.
+>
+> ```bash
+> llama-server -m embeddinggemma-2-Q8_0.gguf --embeddings --pooling mean \
+>   --host 127.0.0.1 --port 18082 -c 2048 -b 512 -ub 512 -t 4 --no-ui
+> ```
+
 ### OpenAI (`text-embedding-3-small`)
 
 ```bash

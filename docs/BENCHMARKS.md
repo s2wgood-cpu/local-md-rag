@@ -137,6 +137,15 @@ Because embedding all 1,804 chunks of the 500-note corpus over a CPU-only OpenAI
 
 *\*`secret_vault_count_in_db = 0` and zero `private-vault/` documents were indexed, embedded, or returned. The benchmark harness recorded `secret_leak_count = 1` strictly because `semantic=True` returns nearest-neighbor public notes on the opaque canary token query (`is_canary=True` with any non-empty hit list counts as a probe failure in `_evaluate_system`).*
 
+### Low-Resource Reference Deployment (`POCO F1`, Measured `2026-12-24`)
+
+To show how lightweight the optional `embeddinggemma-2` Q8_0 sidecar is in practice (no GPU required), we measured a live always-on instance running on a 2018 **POCO F1** (`aarch64`, Snapdragon 845, Debian 13 / Mobian, CPU-only):
+
+- **Model artifact**: `embeddinggemma-2-Q8_0.gguf` (**`296 MB`** on disk)
+- **Server flags**: `llama-server --embeddings --pooling mean -c 2048 -b 512 -ub 512 -t 4 --no-ui`
+- **Process RSS**: **`626.5 MiB`** (`641,536 KiB`, `11.2%` of `5,558 MiB` total RAM; **`4,550 MiB` available**)
+- On a typical desktop/laptop PC, this footprint is even easier to keep resident alongside float16-packed vectors (`50%` smaller than float32).
+
 ## Methodology & Honest Scaling Envelope
 
 - **Why both controlled (Part A) and non-saturated (Part D) suites exist**: Part A verifies exact Korean particle stripping (`100.0%` vs `0.0%` `unicode61 AND` / `90.0%` `unicode61 OR`), split identifiers, and strict canary suppression. Part D intentionally breaks lexical saturation: pure offline FTS5 drops to **`61.1%` R@1 (`12.0%` on `ko_cross_paraphrase`)**, honestly exposing where lexical retrieval stops.
