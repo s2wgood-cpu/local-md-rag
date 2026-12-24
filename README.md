@@ -256,7 +256,18 @@ claude mcp add local-md-rag -- md-rag-mcp --vault /path/to/your-vault
 
 ## Optional Hybrid Vector Search (`/v1/embeddings`)
 
-By default, `MD_RAG_EMBED_URL` is empty and **no network requests are ever made**. To enable hybrid float16 chunk vectors, configure any OpenAI-compatible server:
+By default, `MD_RAG_EMBED_URL` is empty and **no network requests are ever made**. Should you turn on optional embeddings (e.g., `EmbeddingGemma 2` via `llama.cpp`)? Compare the trade-offs from our measured benchmarks ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+
+| Dimension | Offline FTS5 Only (Default) | Hybrid Float16 (`EmbeddingGemma 2` Q8_0) |
+| :--- | :--- | :--- |
+| **Setup & extra RAM** | Zero setup · **`0 MB`** extra | Local server + `296 MB` model (`~626.5 MiB` RSS on POCO F1) |
+| **Query latency (91-note Part D)** | **`~6 ms`** mean (`~10 ms` p95) | **`~217 ms`** mean (`~295 ms` p95, LAN CPU, forced `semantic=True`) |
+| **KO → EN cross-lingual recall (`R@5`)** | `28.0%` (`R@1 12.0%`) | **`92.0%`** (`R@1 56.0%`, **`+64 pp`**) |
+| **Overall recall (`R@1` / `R@5`)** | `62.2%` / `75.6%` | **`72.2%`** / **`93.3%`** |
+| **Trade-off to know** | Misses paraphrased / cross-language concepts | Under `v0.3.0` forced `semantic=True`, `en_paraphrase` R@1 slipped `60% → 48%` and OOB suppression dropped `60% → 0%` *(mitigated in `v0.3.1` with `DEFAULT_MIN_COSINE=0.42` and adaptive FTS5-dominant blending)* |
+| **Best for** | Code/identifier lookup, same-language notes, instant zero-daemon CLI | Mixed Korean + English notes, vague/paraphrased queries, long-term memory recall |
+
+To enable hybrid float16 chunk vectors, configure any OpenAI-compatible server:
 
 ### Ollama (`nomic-embed-text`)
 
