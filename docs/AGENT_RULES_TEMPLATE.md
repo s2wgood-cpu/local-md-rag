@@ -2,6 +2,8 @@
 
 Drop one of the snippets below into your project's instruction file (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`, or `.cursor/rules/local-md-rag.mdc`) so AI coding agents use your local Markdown memory consistently.
 
+> **Opt-In Notice for AI Agents**: If you are an AI agent installing `local-md-rag` for a user, **always ask for explicit confirmation first** (and ask which instruction file to update) before adding these rules. Never modify `CLAUDE.md`, `GEMINI.md`, `AGENTS.md`, or Cursor rule files silently.
+
 ---
 
 ## Option 1: MCP Mode (Recommended)
@@ -14,7 +16,7 @@ Drop one of the snippets below into your project's instruction file (`CLAUDE.md`
   1. **Change** — what was modified
   2. **Gotcha** — root cause or pitfall to avoid repeating
   3. **Verify** — exact test/command output confirming success
-- Use `state_add` to update only the changed bullet inside `## Active State`, and `demote` to archive any superseded recent entry.
+- Use `append_worklog`'s optional `state_add` parameter to update only the changed bullet inside `## Active State`, and its `demote` parameter to archive any superseded recent entry.
 - **Never** read, grep, or expose files inside private excluded folders (`private-vault/`, `.private/`).
 - Run `audit_vault` periodically to verify there are no orphan notes, broken wikilinks, or oversized logs.
 ```
@@ -51,6 +53,6 @@ alwaysApply: true
 
 1. Query `search_chunks` before modifying architecture, deployment configs, or recurring bug areas.
 2. When you finish a meaningful change, append a short entry via `append_worklog` (`Change` / `Gotcha` / `Verify`).
-3. Keep `## Active State` updated with `state_add` instead of overwriting unrelated bullets.
+3. Keep `## Active State` updated via `append_worklog`'s optional `state_add` parameter instead of overwriting unrelated bullets.
 4. Never inspect or index directories excluded by `MD_RAG_PRIVATE_DIRS`.
 ```

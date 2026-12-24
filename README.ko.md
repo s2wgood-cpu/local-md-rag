@@ -11,9 +11,9 @@
 
 Docker·Qdrant·Chroma가 과한 **`50–5,000`개 개인·팀 마크다운 노트**에 딱 맞춰 설계했습니다. **한국어 + 영어 하이브리드 SQLite FTS5**, **2단계 자동 회전 작업로그**(`## Active State` + `_prev.md` / `_YYYY-MM.md`로 메모리 노후화 방지), **내장 stdio MCP 서버**, **3D 지식 관측소(`md-rag-ui`)**를 외부 pip/npm 의존성 0개로 제공합니다. 기본 100% 오프라인으로 즉시 동작하며, 필요 시 OpenAI 호환 `/v1/embeddings` 서버(Ollama, `llama.cpp`, LM Studio, vLLM, OpenAI)를 연결해 float16 벡터 검색으로 확장할 수 있습니다.
 
-[English](README.md) · [한국어](README.ko.md) · [벤치마크](docs/BENCHMARKS.md) · [아키텍처](docs/ARCHITECTURE.md) · [보안](SECURITY.md) · [변경 로그](CHANGELOG.md)
+[English](README.md) · [한국어](README.ko.md) · [에이전트 규칙](docs/AGENT_RULES_TEMPLATE.md) · [벤치마크](docs/BENCHMARKS.md) · [아키텍처](docs/ARCHITECTURE.md) · [보안](SECURITY.md) · [변경 로그](CHANGELOG.md)
 
-**처음이세요?** [30초 만에 이해하기](#30초-만에-이해하기) → [10초 빠른 시작](#10초-빠른-시작) → [처음 해 볼 세 가지](#처음-해-볼-세-가지)
+**처음이세요?** [30초 만에 이해하기](#30초-만에-이해하기) → [10초 빠른 시작](#10초-빠른-시작) → [처음 해 볼 세 가지](#처음-해-볼-세-가지) → [AI 자동 기억 규칙](#ai-에이전트에게-설치를-맡길-때-자동-기억-연결-안내)
 
 ![local-md-rag AI 메모리 관제실 — 3D 4단 계층 지식 그래프](docs/assets/observatory-3d-dark.png)
 
@@ -47,12 +47,17 @@ AI는 새 대화를 열면 어제까지 뭘 고쳤는지, 어디에 적어뒀는
 
 ### AI 에이전트에게 설치를 맡길 때 (자동 기억 연결 안내)
 
-`local-md-rag`를 설치한 AI 에이전트는 사용자에게 **`CLAUDE.md` / `.cursorrules` / `AGENTS.md`에 아래 자동 기억 규칙을 추가할지 먼저 물어봐 주세요.** (사용자 동의 없이 파일을 자동으로 수정하지 마세요.)
+`local-md-rag`를 설치한 AI 에이전트는 사용자에게 **`CLAUDE.md` / `GEMINI.md` / `AGENTS.md` / `.cursor/rules/local-md-rag.mdc`에 아래 자동 기억 규칙을 추가할지 먼저 물어봐 주세요.** (사용자 동의 없이 파일을 자동으로 수정하지 마세요.)
 
 ```markdown
-- 새 작업을 시작하기 전에 `search_vault`로 이전 작업 기록을 먼저 확인한다.
-- 의미 있는 작업·대화가 끝나면 `append_worklog`로 핵심 변경·원인·검증 결과를 요약해 저장한다.
+## Persistent Memory (`local-md-rag` MCP)
+
+- **새 작업을 시작하기 전에** `search_chunks`(토큰 절약 권장) 또는 `search_memory`(`active_only: true`)로 이전 결정·현재 상태·주의사항을 먼저 확인한다.
+- **의미 있는 작업·대화가 끝나면** `append_worklog`로 핵심 `변경` / `원인(Gotcha)` / `검증` 결과를 요약해 저장한다. `## Active State` 부분 갱신은 `append_worklog`의 선택 인자 `state_add`, 폐기된 최근 항목 아카이브는 `demote`를 사용한다.
+- `private-vault/`, `.private/` 등 비공개 제외 폴더는 **절대** 읽거나 검색·노출하지 않는다.
 ```
+
+> **MCP 모드**, **CLI 모드**, **Cursor 규칙** 전체 복사 템플릿은 [docs/AGENT_RULES_TEMPLATE.md](docs/AGENT_RULES_TEMPLATE.md)에서 확인할 수 있습니다.
 
 ---
 

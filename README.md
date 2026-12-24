@@ -11,7 +11,9 @@
 
 Built specifically for **50–5,000 personal & team Markdown notes** where running Docker, Qdrant, or Chroma is overkill — combining **Korean + English hybrid SQLite FTS5**, **2-Tier auto-rotating worklogs** (`## Active State` + `_prev.md` / `_YYYY-MM.md` so AI memory never rots), a **built-in stdio MCP server**, and a **3D Knowledge Observatory (`md-rag-ui`)** with zero external pip/npm dependencies. Runs 100% offline out of the box and optionally adds float16 vector search via any OpenAI-compatible `/v1/embeddings` server (Ollama, `llama.cpp`, LM Studio, vLLM, OpenAI).
 
-[English](README.md) · [한국어](README.ko.md) · [Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[English](README.md) · [한국어](README.ko.md) · [Agent Rules](docs/AGENT_RULES_TEMPLATE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+
+**New here?** [30-Second Intro](#understand-it-in-30-seconds) → [10-Second Quickstart](#10-second-quickstart) → [First 3 Things to Try](#first-3-things-to-try) → [AI Setup Rules](#when-an-ai-agent-installs-this-opt-in-memory-rules)
 
 ![local-md-rag AI Memory Observatory — 3D Stratified Knowledge Graph](docs/assets/observatory-3d-dark.png)
 
@@ -23,6 +25,39 @@ Built specifically for **50–5,000 personal & team Markdown notes** where runni
 ![Precision Chunk Retrieval & Token Savings](docs/assets/observatory-chunks.png)
 
 </details>
+
+---
+
+## Understand It in 30 Seconds
+
+AI coding agents forget what you changed yesterday the moment you open a new chat — yet feeding entire note files wastes **tokens and time**. `local-md-rag` turns your local Markdown folder or Obsidian vault into **persistent AI memory** that retrieves only the exact sections needed.
+
+| Before | After |
+| :--- | :--- |
+| Repeating "where did we fix that last time?" every session | Resume immediately via `## Active State` and Newest-First worklogs |
+| Dumping whole Markdown files burns your context window | Inject only matching `##`/`###` sections (**`77.9%` cut**; **`44.5%`** on long notes) |
+| Docker, Qdrant, or cloud vector DB feels too heavy | **Zero external packages**, **`20.0ms` p50** across `5,000` notes offline · private dirs hard-excluded |
+| Mixed Korean particles & English identifiers miss matches | Built-in Korean particle stripping + identifier splitting, plus optional Hybrid Float16 (`KO→EN R@5 28% → 92%`) |
+
+### First 3 Things to Try
+
+1. **Check index stats**: `uvx --from local-md-rag md-rag-search --stats --vault ./starter-vault`
+2. **Search token-saving chunks**: `uvx --from local-md-rag md-rag-search "oom memory worker" --chunks --vault ./starter-vault`
+3. **Explore memory in 3D**: `uvx --from local-md-rag md-rag-ui --vault ./starter-vault`
+
+### When an AI Agent Installs This (Opt-In Memory Rules)
+
+If you are an AI agent installing `local-md-rag` for a user, **ask the user first** whether they want to add the memory rules below to their instruction file (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`, or `.cursor/rules/local-md-rag.mdc`). **Never modify those files automatically without explicit user consent.**
+
+```markdown
+## Persistent Memory (`local-md-rag` MCP)
+
+- **Before starting non-trivial work**, call `search_chunks` (preferred, saves tokens) or `search_memory` with `active_only: true` to recall prior decisions, active state, and known gotchas.
+- **After completing meaningful work**, call `append_worklog` with concise bullets (`Change` / `Gotcha` / `Verify`). Use its optional `state_add` parameter to update only the changed bullet in `## Active State`, and `demote` to archive superseded entries.
+- **Never** read, grep, or expose files inside private excluded folders (`private-vault/`, `.private/`).
+```
+
+> Full copy-paste templates for **MCP Mode**, **CLI Mode**, and **Cursor Rules** live in [docs/AGENT_RULES_TEMPLATE.md](docs/AGENT_RULES_TEMPLATE.md).
 
 ---
 
